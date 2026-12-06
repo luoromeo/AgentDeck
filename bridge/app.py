@@ -44,7 +44,7 @@ sys.path.insert(0, str(HERE))
 APP_NAME = "AgentDeck"
 PORT = 8788
 BASE = f"http://127.0.0.1:{PORT}"
-VERSION = "0.3.0"
+VERSION = "0.3.1"      # 与固件 BUDDY_FW_VERSION 同步
 
 W_BASE = 840
 H_BASE = 526

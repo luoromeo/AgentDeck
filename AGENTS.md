@@ -17,7 +17,7 @@
 - 不要引入新依赖。电脑端除了 `bridge/requirements.txt` 那四个可选包，全是标准库；
   固件端 `lib_deps` 已经固定，加库要考虑 flash 和 LVGL 堆。
 
-## 五条硬约束
+## 七条硬约束
 
 1. **改 `firmware/src/ui.cpp` 的版面，必须同改 `bridge/virtual_screen.html`。**
    两者是同一套版式的两份实现，网页虚拟屏要和真机像素级同构，用户靠它免刷机调 UI。
@@ -29,7 +29,9 @@
 
 3. **设备是纯 HTTP server，电脑主动推。** 不要改成"设备去连电脑"：
    电脑休眠/换网络会在设备上留下永久连接失败。
-   设备侧只有 4 个路由：`/api/hello` `/api/state` `/api/revoke` `/api/wifi`。
+   设备侧只有 5 个路由：`/api/hello` `/api/state` `/api/revoke` `/api/wifi` `/api/ota`。
+   （`/api/ota` 是唯一的例外方向：电脑只下发 URL，固件在 `net_tick()` 里自己去拉
+   `fw.bin` —— 那是 File Transfer，不是长连接。）
 
 4. **烧录用 `-e amoled216`（或 `-e amoled216s3`），永远不要不带 `-e`。**
    不带 `-e` 会把两个 env 都构建，最后一个（S3）会被刷进 C6，白等 4 分钟。
@@ -44,6 +46,13 @@
    `TP_HOLD_MS 55` 就是为了把这帧并进同一次按压（design.md §34 有实测数据）。
    同理**不要**顺手打开 `TP_MIN_PRESS_MS` / `TP_RELEASE_GAP`：它们会吞掉真实的
    短按和快速连按。
+
+7. **OTA 只能是"设备拉 + 用户点"，不许改成自动推送升级。** 桥接每秒推帧，电脑一
+   重编译 `otv` 就变；若"看到新版本就刷"，重编译一次屏幕自己刷一遍，刷到一半断网
+   就是砖。所以：`POST /api/ota` 只置标志、`ota_run()` 在 `net_tick()` 里跑、
+   设置页那行必须用户点。**别删 `#ota` 串口命令**——真机没法远程点屏幕，它是唯一
+   能验证整条链路的办法。下载循环里每块 `delay(1)` 也不能去掉（不 delay 会 WDT 复位）。
+   design.md §35 有完整原因和实测日志。
 
 ## 构建 / 刷机 / 验证
 

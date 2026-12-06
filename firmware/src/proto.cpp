@@ -89,6 +89,12 @@ bool proto_feed(const char *line, Buddy *m) {
     net_set_location(wx["la"] | 0.0f, wx["lo"] | 0.0f, wx["c"] | "");
   }
 
+  // OTA：电脑把"最新固件在哪"捎在帧里。设备不主动拉——只有用户在设置页
+  // 点一下才发 POST /api/ota（见 net.cpp 的 ota_run）。没有这两个键的老桥接
+  // 会把它们写成空串，设置页显示 no computer，不影响别的一切。
+  copy_utf8(m->ota_url, sizeof(m->ota_url), doc["ota"] | "");
+  copy_utf8(m->ota_ver, sizeof(m->ota_ver), doc["otv"] | "");
+
   JsonArray arr = doc["s"];
   if (arr.isNull()) return false;
 

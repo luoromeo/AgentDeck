@@ -198,6 +198,33 @@ python -c "import serial;s=serial.Serial('COM7',115200,timeout=1);print(s.readli
 （`LV_MEM_SIZE` 是 `firmware/include/lv_conf.h` 里的 96KB。这一屏的控件全是开机就建好的，
 所以启动后的数字就是峰值 —— 加页面/加控件后如果 free 掉到 8K 以下，得先调大这个值。）
 
+### 3.4 以后升级：不用插线（OTA）
+
+第一次刷完之后，改固件只有两步：
+
+```powershell
+cd firmware
+.\build.cmd          # 编译；桥接会自动认出新的 firmware.bin（大小+mtime 变了）
+```
+
+然后在板子上滑到 **Settings**，点 **Update firmware** 那一行。进度条走完设备自己重启，
+状态会变成 `up to date`。
+
+原理：设备反过来从电脑拉 `http://<电脑IP>:8788/fw.bin`（桥接把
+`firmware/.pio/build/amoled216/firmware.bin` 直接挂在这个路由上）。所以：
+
+- 板子和电脑要**同一个局域网**，电脑端应用得在跑（不在时那行显示 `no computer`）；
+- **不会自动升级**：电脑重编译不会偷偷刷屏，永远要在屏上点一下；
+- 刷坏了怎么办：长按 KEY 关机、按住 BOOT 再上电进下载模式，USB 重刷一次就回来
+  （`Update.end()` 校验不过不会切分区，正常断网不会变砖）。
+
+串口验证（不想去点屏幕时）：`#ota` 等同于点一下那一行，日志长这样：
+
+```
+[ota] GET 200 len 4201568
+[ota] ok -> restart
+```
+
 ---
 
 ## 4. 配网 + 配对

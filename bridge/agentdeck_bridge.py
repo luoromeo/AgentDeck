@@ -35,6 +35,7 @@ import json
 import os
 import queue
 import re
+import socket
 import sys
 import threading
 import time
@@ -65,11 +66,55 @@ except Exception:  # pragma: no cover
 # /event 是 Cursor 钩子的入口，只认本机回环，见 Handler.do_POST。
 HOST = "0.0.0.0"
 PORT = 8788
-VERSION = "0.3.0"      # 与固件 BUDDY_FW_VERSION 同步
+VERSION = "0.3.1"      # 与固件 BUDDY_FW_VERSION 同步
 ESP_VID = 0x303A
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCREEN_HTML = os.path.join(HERE, "virtual_screen.html")
+
+# ---------------------------------------------------------------------------
+# OTA：把本机编译好的固件挂到 /fw.bin，让设备自己来拉
+#
+# 设备是拉的那一方（firmware/src/net.cpp 的 ota_run）：它拿到帧里的 ota 地址，
+# 用户点一下才 GET 这个 URL 写进 OTA 分区。所以这里只需要"有文件就挂出来"，
+# 没有文件就不带这两个键——设备会显示 no computer，而不是报错。
+# ---------------------------------------------------------------------------
+FW_BIN = os.path.join(os.path.dirname(HERE), "firmware", ".pio", "build",
+                      "amoled216", "firmware.bin")
+_FW = {"key": None, "url": "", "stamp": ""}
+_LAN_IP = ""
+
+
+def lan_ip() -> str:
+    """本机在局域网里的地址。设备要从这个地址拉文件，127.0.0.1 它够不着。"""
+    global _LAN_IP
+    if not _LAN_IP:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 53))    # 不发包，只让内核挑一条出网路由
+            _LAN_IP = s.getsockname()[0]
+            s.close()
+        except OSError:
+            _LAN_IP = "127.0.0.1"
+    return _LAN_IP
+
+
+def fw_info() -> tuple[str, str]:
+    """(下载地址, 构建戳)；没有编译产物时是空串。
+
+    构建戳 = 文件大小 + 修改时间的十六进制。设备只是拿它比对"这一版是不是
+    已经刷过"，不做完整性校验——那件事由 Content-Length + Update 自己管。
+    """
+    try:
+        st = os.stat(FW_BIN)
+    except OSError:
+        return "", ""
+    key = (st.st_size, int(st.st_mtime))
+    if _FW["key"] != key:
+        _FW["key"] = key
+        _FW["stamp"] = f"{st.st_size:x}{int(st.st_mtime):x}"[:19]
+        _FW["url"] = f"http://{lan_ip()}:{ARGS.http_port}/fw.bin"
+    return _FW["url"], _FW["stamp"]
 
 # 打包后：exe 同目录若放了 virtual_screen.html，优先用它。
 # 这样改界面不用重新打包，也方便临时换一份皮肤。
@@ -409,7 +454,7 @@ class Machine:
         设备在 /api/state 的回执里只说"要看哪个 si"，我们再用 detail() 回一帧 dt。
         """
         d = self.snapshot()
-        return {
+        frame = {
             "t": "st",
             "q": d["seq"],
             "s": [{"si": (r.get("sid") or "")[:11],
@@ -421,6 +466,12 @@ class Machine:
             # 所以重复发送没有代价，而这样桥接重启/换城市都能自愈。
             "wx": {"la": WX["lat"], "lo": WX["lon"], "c": WX["city"]},
         }
+        # OTA：有编译产物才广告（没有就整两个键都不出现，设备显示 no computer）
+        ota_url, ota_stamp = fw_info()
+        if ota_url:
+            frame["ota"] = ota_url
+            frame["otv"] = ota_stamp
+        return frame
 
     def detail(self, sid: str) -> Optional[dict]:
         """一帧 dt：设备点开的那条会话的完整内容（列表里只发 40 字符）。
@@ -635,6 +686,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             except OSError:
                 return self._send(500, b'{"error":"virtual_screen.html missing"}')
+        if path == "/fw.bin":
+            # 设备拿 HTTPClient 直接拉整包（约 4MB）。一次读进内存发出去：
+            # 这点开销比流式发送 + Range 处理的复杂度划算得多。
+            try:
+                with open(FW_BIN, "rb") as f:
+                    data = f.read()
+            except OSError:
+                return _err(self, 404, "no_bin", "firmware.bin 还没编译（先 pio run）")
+            return self._send(200, data, "application/octet-stream")
         if path == "/health":
             return self._send(200, b'{"ok":true}')
         if path == "/devlog":

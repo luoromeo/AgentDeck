@@ -18,7 +18,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define BUDDY_FW_VERSION "0.3.0"
+#define BUDDY_FW_VERSION "0.3.1"
 
 // 广播后等 3 秒收应答
 #define NET_SCAN_MS      3000UL
@@ -68,6 +68,13 @@ void net_tick();
 
 const NetInfo *net_info();
 void net_set_battery(uint8_t pct, bool charging);
+
+// OTA：电脑（桥接）把编译好的 firmware.bin 挂在 /fw.bin 上，并在状态帧里
+// 广告地址（见 proto.cpp 的 ota / otv）。设备是拉的那一方：用户在设置页
+// 点一下才拉，免得电脑一重编译就把屏刷一遍。
+void net_ota_begin(const char *url, const char *stamp);
+bool net_ota_busy();
+const char *net_ota_installed();   // 上次刷成功的构建戳（空串 = 没刷过）
 
 void net_on_frame(net_frame_cb cb);
 void net_on_pair(net_pair_cb cb);
