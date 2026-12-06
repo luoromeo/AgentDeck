@@ -38,6 +38,13 @@
 5. **`firmware/src/ui.cpp` 是 CRLF 行尾。** 用 PowerShell here-string 做多行
    `.Replace()` 会静默不生效；用 `edit` 工具或显式 `` `r`n ``。
 
+6. **`touch_cb()` 里那个"保持窗口"不能删。** CST92xx 是报告制：`getPoint()` 返回 0
+   既可能是松手、也可能是这一轮没新报告；而且它在抬起帧之后 22~27ms 还会补发一帧
+   同坐标的"按下"，LVGL 会当成第二次点击（键盘一次输入两个字符）。
+   `TP_HOLD_MS 55` 就是为了把这帧并进同一次按压（design.md §34 有实测数据）。
+   同理**不要**顺手打开 `TP_MIN_PRESS_MS` / `TP_RELEASE_GAP`：它们会吞掉真实的
+   短按和快速连按。
+
 ## 构建 / 刷机 / 验证
 
 ```powershell

@@ -1,4 +1,4 @@
-// AgentDeck · ESP32-C6-Touch-AMOLED-2.16
+﻿// AgentDeck · ESP32-C6-Touch-AMOLED-2.16
 //
 // 上电顺序（顺序错了表现为黑屏，且很难查）：
 //   1. USB CDC -> 2. Wire -> 3. PMU(开 ALDO3) -> 4. 触摸 -> 5. 屏幕 QSPI -> 6. LVGL
@@ -99,16 +99,87 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *px) 
   lv_disp_flush_ready(drv);
 }
 
+// ---------------------------------------------------------------------------
+// 触摸：CST92xx 是"报告制"（读一次队列就空），LVGL 是"电平制"（每次问你现在按没按）
+// ---------------------------------------------------------------------------
+// 实测（2026-12-06，45 次真实按压的串口记录）暴露的规律：
+//   真按压 60~140ms，按下期间两次报告之间的空档 ≤20ms（控制器约 10ms 一帧，很稳）；
+//   但**松手之后约 25ms 会再来一帧坐落在同一坐标上的"按下"帧**，只持续 11~26ms。
+//   （例：PR 102,195 → REL 26ms 后 → PR 102,195 持续 14ms → REL）
+// 坐标一模一样到像素，人手指做不到，所以是控制器在抬起的帧之后又补发了一帧残留数据。
+// LVGL 只认"按下→松开"，于是这一帧残留就变成了**第二次点击** —— 键盘上就是
+// 一次按键输入两个字符。
+//
+// 三道闸（值都取自上面那份实测，不是拍的）：
+//   TP_HOLD_MS      读到 0 之后仍当"手还在"，最多再等这么久。实测按下期间的空档 ≤20ms、
+//                   残留帧在松手后 22~27ms 到，取 55ms 两者都覆盖；副作用是松手判定
+//                   晚 55ms，人手感觉不到。
+//   TP_MIN_PRESS_MS / TP_RELEASE_GAP  默认关（0）。它们看着更"安全"，其实都会误杀真实
+//                   输入：实测有 22ms 的真实短按（读数周期 30ms 时一次按压可能只落到
+//                   一帧），而人手快速连按两下同一个键的间隔可以短到 100ms 以内。
+//                   残留帧既然已经被 TP_HOLD_MS 并进同一次按压，就不需要它们了。
+//                   真遇到"隔很久才冒出来的幽灵点"再打开这两个，值从日志里定。
+#define TP_TRACE        0     // 1 = 每次按下/松手打一行串口（调触摸时开）
+#define TP_HOLD_MS      55
+#define TP_MIN_PRESS_MS 0
+#define TP_RELEASE_GAP  0
+
+static uint32_t tp_last_report_ms;   // 最近一次真的读到坐标的时刻
+static int16_t  tp_x, tp_y;          // 最近一次坐标（保持期间一直报同一个点）
+static bool     tp_raw;              // 原始：手在屏上（报告 + 保持窗口）
+static bool     tp_down;             // 上一轮报给 LVGL 的状态
+static uint32_t tp_press_ms;         // 这次按下的起点
+static uint32_t tp_rel_ms;           // 上次报给 LVGL 的松手时刻
+static uint32_t tp_blank_max;        // 诊断：这次按下期间最长空档
+
 static void touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
   int16_t xs[2] = {0, 0}, ys[2] = {0, 0};
   uint8_t n = touch.getPoint(xs, ys, 1);
+  uint32_t now = millis();
+
   if (n > 0) {
-    data->point.x = xs[0];
-    data->point.y = ys[0];
-    data->state = LV_INDEV_STATE_PR;
-  } else {
-    data->state = LV_INDEV_STATE_REL;
+    if (tp_raw) {
+      uint32_t gap = now - tp_last_report_ms;
+      if (gap > tp_blank_max) tp_blank_max = gap;
+    }
+    tp_x = xs[0];
+    tp_y = ys[0];
+    tp_last_report_ms = now;
   }
+
+  bool raw = (n > 0) || (tp_raw && (now - tp_last_report_ms) < (uint32_t)TP_HOLD_MS);
+  if (raw && !tp_raw) {          // 原始按下：开始候选
+    tp_press_ms = now;
+    tp_blank_max = 0;
+  }
+  tp_raw = raw;
+
+  bool down;
+  if (!raw) {
+    down = false;
+  } else if (now - tp_rel_ms < (uint32_t)TP_RELEASE_GAP) {
+    down = false;                // 刚松手：残留帧 / 抖动，整段吞掉
+  } else {
+    down = (now - tp_press_ms) >= (uint32_t)TP_MIN_PRESS_MS;
+  }
+
+#if TP_TRACE
+  if (down != tp_down) {
+    if (down) {
+      Serial.printf("[tp] t=%lu PR x=%d y=%d\n", (unsigned long)now, tp_x, tp_y);
+    } else {
+      Serial.printf("[tp] t=%lu REL held=%lu blank_max=%lu\n", (unsigned long)now,
+                    (unsigned long)(now - tp_press_ms), (unsigned long)tp_blank_max);
+    }
+  }
+#endif
+
+  if (tp_down && !down) tp_rel_ms = now;   // 只记录真的报出去的松手
+  tp_down = down;
+
+  data->point.x = tp_x;
+  data->point.y = tp_y;
+  data->state = down ? LV_INDEV_STATE_PR : LV_INDEV_STATE_REL;
 }
 
 static void tick_cb(void *arg) { lv_tick_inc(2); }
