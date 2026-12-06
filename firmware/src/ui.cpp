@@ -1777,7 +1777,16 @@ static void settings_tick() {
   // 刚失败/刚点过的那句话先留 4 秒，别被 "tap to install" 立刻盖掉
   if (st_ota_note_at && millis() - st_ota_note_at < 4000) return;
   const Buddy *m = g_m;
-  if (!m || !m->ota_url[0]) { st_ota_set("no computer"); return; }
+  bool have = m && m->last_rx;
+  uint32_t age = have ? (millis() - m->last_rx) : 0xFFFFFFFFUL;
+
+  // 刚上电那十几秒一帧都还没收到：说 "no computer" 是冤枉电脑（它可能就在那儿），
+  // 说 "up to date" 是瞎猜。给一句中性的。OTA 刷完重启一定会看到这一档，
+  // 那时候用户正盯着这一行，别让他以为升级把连接弄坏了。
+  if (!have && millis() < 20000) { st_ota_set("waiting for pc"); return; }
+  // 反过来，超过 15 秒没有新帧就别再念旧结论了 —— 电脑关了/换网了就是没电脑。
+  if (!have || age > 15000) { st_ota_set("no computer"); return; }
+  if (!m->ota_url[0]) { st_ota_set("waiting for pc"); return; }
   if (m->ota_ver[0] && !strcmp(m->ota_ver, net_ota_installed())) {
     st_ota_set("up to date");
     return;
