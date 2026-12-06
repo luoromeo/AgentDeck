@@ -48,3 +48,6 @@ void ui_ota_note(const char *msg);
 // 这块屏是 QSPI 只写、没有回读，屏幕截图在硬件上不成立；控件树 + 坐标是能拿到的
 // 唯一"照片"，重叠、越界、字号太小都能从坐标里直接算出来。见 §34。
 void ui_debug_dump();
+
+// 测试用：起一次带动画的翻页（`#bench` 用它量帧间隔）
+void ui_bench_swipe(void);

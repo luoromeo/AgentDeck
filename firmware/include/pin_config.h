@@ -46,6 +46,11 @@
   // 没有 PSRAM：整屏 450KB 放不下，缓冲只能 1/10 屏
   #define BUDDY_FB_DIV 10
 
+  // QSPI 时钟。整屏 480x480x2B = 450KB，40MHz 四线 = 20MB/s，光传输就 23ms ——
+  // 这就是"翻页不顺"的根。80MHz 能砍一半，但要看板子走线撑不撑得住（撑不住
+  // 就是雪花/撕裂），所以做成一个可调的数，靠实测决定。
+  #define BUDDY_QSPI_HZ 80000000
+
 #elif defined(CONFIG_IDF_TARGET_ESP32S3)
 
   // ---------------- ESP32-S3（S3R8，8MB PSRAM） ----------------
@@ -72,6 +77,7 @@
 
   // PSRAM 富余，缓冲给到 1/5 屏，脏区推送更连贯
   #define BUDDY_FB_DIV 5
+  #define BUDDY_QSPI_HZ 40000000
 
 #else
   #error "不支持的芯片：只写了 ESP32-C6 和 ESP32-S3 的脚位"

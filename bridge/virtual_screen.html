@@ -195,6 +195,8 @@ let ui = {
 
 // 方便直接看某一屏：?unpaired=1  或  ?page=1
 let presetPair = false;
+// 顶栏电量：固件读 AXP2101，网页这边没有真值，默认给样本，?batt=78&chg=1 覆盖
+let battPct = 78, battChg = false;
 {
   const q = new URLSearchParams(location.search);
   if (q.get('unpaired') === '1') {
@@ -215,6 +217,11 @@ let presetPair = false;
   if (q.get('page') !== null) ui.page = Math.max(0, Math.min(5, parseInt(q.get('page'), 10) || 0));
   // ?shot=1 只留屏（配合无头浏览器截 480×480，见 docs/screens/）
   if (q.get('shot') === '1') document.documentElement.classList.add('shot');
+  if (q.get('batt') !== null) {
+    const v = parseInt(q.get('batt'), 10);
+    battPct = isNaN(v) ? 78 : Math.max(-1, Math.min(100, v));
+  }
+  if (q.get('chg') === '1') battChg = true;
 }
 
 function font(size, weight) { g.font = (weight||600) + ' ' + size + 'px ' + M; }
@@ -237,6 +244,23 @@ function drawHead(pill, pillCol) {
   g.strokeStyle = hexA(pillCol, .65); g.lineWidth = 1;
   rrect(QR - 66 + .5, 25.5, 65, 21, 10.5); g.stroke();
   stxt(pill, QR - 33, 40, 10, pillCol, 'center', 600);
+
+  // 电量：固件挂在 lv_layer_top()（六页共用，见 ui.cpp BAT_X/BAT_Y），
+  // 外壳 24x13 在 288,29，数字右对齐到 352，充电时画一道闪电。
+  const bcol = battChg ? '#22C55E' : (battPct < 0 ? '#6B7280' : (battPct <= 15 ? '#EF4444' : '#9CA3AF'));
+  g.strokeStyle = 'rgba(75,85,99,.7)'; g.lineWidth = 1;
+  rrect(288.5, 29.5, 23, 12, 3); g.stroke();
+  g.fillStyle = 'rgba(75,85,99,.7)'; g.fillRect(312, 33, 2, 5);
+  if (battPct > 0) {
+    g.fillStyle = bcol;
+    g.fillRect(290, 31, Math.max(1, Math.round(20 * battPct / 100)), 9);
+  }
+  if (battChg) {
+    g.strokeStyle = '#050505'; g.lineWidth = 2; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(302, 31); g.lineTo(298, 36); g.lineTo(301, 36); g.lineTo(298, 40);
+    g.stroke(); g.lineCap = 'butt';
+  }
+  stxt(battPct < 0 ? '--' : battPct + '%', 352, 40, 14, bcol, 'right', 500);
   g.fillStyle = 'rgba(255,255,255,.06)';
   g.fillRect(QX, 62, QW, 1);
 }
@@ -663,7 +687,12 @@ function drawPomo() {
 // 到点不再盖一层整屏弹窗，而是滑到这一页（固件 water_show → ui_go(UI_V_WATER)），
 // 40 秒没人点就退、十分钟后再来；点整页 = 记一杯。预览 ?water=1 就是这一页。
 const WCOL = '#38BDF8';
-const water = { cups: 3, every: 45, open: false };
+const water = { cups: 3, every: 45, open: false, resetAt: 0 };
+
+// 长按 700ms 清零（跟固件 water_reset_do 一致）
+function waterReset() {
+  water.cups = 0; water.open = false; water.resetAt = Date.now(); draw();
+}
 
 function drawWater() {
   stxt('WATER', QX, 84, 10, '#6B7280', 'left', 500);
@@ -687,8 +716,12 @@ function drawWater() {
   else                    state = 'next reminder in ' + water.every + 'm';
   stxt(state, 240, 308, 20, water.open ? WCOL : '#6B7280', 'center');
 
-  stxt(water.open ? 'tap to log a cup' : 'tap anywhere to log a cup', 240, 354, 12,
-       '#6B7280', 'center');
+  let hint;
+  if (water.resetAt && Date.now() - water.resetAt < 1500) hint = 'count cleared - starting over';
+  else if (water.open)    hint = 'tap to log a cup';
+  else if (water.every)   hint = 'tap to log a cup  ·  hold to reset';
+  else                    hint = 'give yourself a nudge: ' + water.every + ' min';
+  stxt(hint, 240, 354, 12, '#6B7280', 'center');
 
   dots(6, 0);
 }
@@ -1023,7 +1056,9 @@ cv.addEventListener('pointerdown', e => {
   // 手指按住不动也会抖过 scroll_limit，LVGL 就把这次按下当成滑页、LONG_PRESSED
   // 再也不发；固件里改成 PRESSING 自己算，这里跟着对齐 700ms / 18px。
   holdTimer = setTimeout(() => {
-    if (dragX !== null && ui.paired && ui.page === 1 && !detail) { pomoReset(); dragX = null; }
+    if (dragX === null || !ui.paired || detail) return;
+    if (ui.page === 1) { pomoReset(); dragX = null; }
+    else if (ui.page === 0) { waterReset(); dragX = null; }
   }, 700);
 });
 cv.addEventListener('pointermove', e => {
@@ -1048,6 +1083,7 @@ cv.addEventListener('pointerup', e => {
     // 详情页开着：点哪儿都是"关掉"（固件也是这么做的，整屏都是关闭按钮）
     if (detail) { detail = null; return; }
     if (ui.page === 0) {                        // 喝水页：整页都是"记一杯"
+      if (water.resetAt && Date.now() - water.resetAt < 500) return;
       water.cups++; water.open = false; return;
     }
     if (ui.page === 1) { pomoTap(); return; }   // 番茄钟：整页都是按钮
