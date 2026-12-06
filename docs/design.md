@@ -1503,3 +1503,121 @@ PWR 那颗键归 AXP2101：接电即开机、长按断电、单击开机，固�
 带 16px 内边距，而子项的坐标是按"卡左上角"写的。`#dump` 里看得很清楚
 （`obj 1482,284 396x112` 下面跟着 `label 1518,318`）。显式
 `lv_obj_set_style_pad_all(about, 0, 0)` 之后行距才对上网页预览的 300/322/342/362。
+
+## 36. 顶栏电量、渲染测速（#bench）、喝水长按清零
+
+三件事挤在一次改动里，因为它们都指向同一个问题：**屏幕每帧能画多少东西**。
+
+### 36.1 顶栏电量
+
+原来电量只在设备页的 DS 详情行里出现（`battery 86%` 那种），顶栏只有品牌 + LIVE 胶囊。
+加电量时做了两个决定：
+
+**为什么挂在 `lv_layer_top()` 而不是各页的 `mk_head()`。** 六个页面共用一套页头，
+但页头是每页各建一份的 —— 要在六页都加电量，得多建 6×(3 个对象) ≈ 18 个对象，
+而且刷新时六份都要 `set_text`。挂到 `lv_layer_top()` 上只建一份、在**最上层**，
+顺带解决另一个问题：时钟覆盖层（`pan_clock`）和详情覆盖层都是整屏不透明的，
+挂在根上的控件会被盖住，`layer_top` 不会。代价是它不属于任何一页，位置写死（见下）。
+
+**坐标与颜色。** 图标 24×13 圆角 3 描边 `0x4B5563`、放在 `BAT_X 288 / BAT_Y 29`，
+正极 2×5 在 `312,33`，数字 38 宽右对齐到 `352`，基线 26（`montserrat_14`）。
+颜色规则（和网页预览同一份）：
+
+| 状态 | 颜色 |
+|---|---|
+| 充电中（`isCharging()`） | `#22C55E` 绿，并在电池内画一道黑色闪电 |
+| 读不到（`batt == 255`） | `#6B7280` 灰，文字 `--` |
+| ≤ 15% | `#EF4444` 红 |
+| 其它 | `#9CA3AF` 灰白 |
+
+填充宽 = `(BAT_W - 4) * pct / 100`。`batt_apply()` 用 `bat_pct / bat_chg` 两个缓存挡住
+重复 `set_text`（每 400ms 一次，和 `hdr_apply` 同一个节拍）。
+
+闪电是 `lv_line` 折线 `{{6,0},{2,5},{5,5},{2,9}}`，色 `0x050505`（近黑，压在填充色上），
+线宽 2。用折线不用字符：Montserrat 里没有 ⚡。
+
+### 36.2 `#bench`：先量再改
+
+"卡不卡"这种问题最容易被"我感觉快了"糊过去，所以固件里留了一条串口命令。
+发 `#bench` 后：
+
+1. 先 `lv_obj_invalidate(lv_scr_act())` + `lv_refr_now()` **空刷一次**（第一遍要解码
+   字形，算进去会偏大）；
+2. 再计时一次整屏刷新 → `full`；
+3. 调 `ui_bench_swipe()` 发起一次带动画的翻页（`lv_obj_scroll_to_x(tv, v*480, LV_ANIM_ON)`，
+   8.4 没有 `lv_tileview_set_tile()`），一直 `lv_timer_handler()` 到**连续 40ms 没有再推屏**
+   为止 → `settle`（画面停稳的真实用时）、帧数、平均/最大单帧耗时。
+
+在 `.testenv/grab_dump_warm.py` 旁边配了 `.testenv/bench.py COM8`：等 `[net] sta up` 之后
+12 秒再发命令（太早发，桥接还没推第一帧，顶栏/胶囊还在 OFFLINE，数值会假）。
+
+**实测（同一块板子，只改 QSPI 时钟）：**
+
+```
+40MHz  [bench] full 87239 us (11.5 fps) | anim 58 frames / 711707 us, avg 4307 us, max 5063 us
+80MHz  [bench] full 76528 us (13.1 fps) | anim 60 frames / 699813 us, avg 3258 us, max 3846 us
+```
+
+整屏 −12%，单帧 −24%。**但别指望它能翻倍**：480×480×2B = 460800 字节，80MHz 四线
+≈ 40MB/s ≈ **11.5ms**，剩下约 **65ms 全是软件渲染**（160MHz 单核 + 混排中文字形 +
+逐像素混合）。所以 QSPI 从 40 提到 80 只动了那 11.5ms 的一半，其余推不动 —— 想再快
+得减要画的东西，不是加总线频率。
+
+改这个数在 `firmware/include/pin_config.h` 的 `BUDDY_QSPI_HZ`（两个板子分支各一份），
+`main.cpp` 里 `gfx->begin(BUDDY_QSPI_HZ)`。**80MHz 是赌走线**：撑得住是 13fps，
+撑不住就是雪花/撕裂。所以做成可调的数、默认留 80，肉眼看到花屏就改回 `40000000`，
+不用改别的。
+
+### 36.3 一个白试了的改动：翻页动画时长
+
+曾想把翻页动画从默认的 300ms 缩到 180ms（`lv_obj_set_style_anim_time(tv, 180, 0)`），
+量出来完全没变化。真因在 `lv_obj_scroll.c`：
+
+```c
+#define SCROLL_ANIM_TIME_MIN    200    /*ms*/
+#define SCROLL_ANIM_TIME_MAX    400    /*ms*/
+...
+uint32_t t = lv_anim_speed_to_time((lv_disp_get_hor_res(d) * 2) >> 2, 0, dx);
+if(t < SCROLL_ANIM_TIME_MIN) t = SCROLL_ANIM_TIME_MIN;
+if(t > SCROLL_ANIM_TIME_MAX) t = SCROLL_ANIM_TIME_MAX;
+```
+
+滚动动画的时长是**按距离算速度再夹到 200~400ms**，跟 `style_anim_time` 无关。
+滚一屏 480px 算出来 2000ms，被夹到 400ms —— 也就是每次翻页固定 400ms，改不动
+（除非改库，而 `libdeps` 不入库，改了下一个人就复现不出来）。这一改已回退，
+代码里没留。
+
+### 36.4 喝水页长按清零
+
+番茄钟那套"PRESSING 自己算长按"（§33）原样搬过来：`WT_HOLD_MS 700` +
+`WT_HOLD_SLOP 18`，`PRESSED` 记起点、`PRESSING` 每帧比时长与位移，够久且没走远就
+`water_reset_do()`：杯数归零、`water_save()`、重排下次提醒、重绘。
+
+两个细节：
+
+- 长按之后 LVGL 还会补发一个 `CLICKED`（手指确实抬起了），所以 `water_ack_cb` 开头
+  有 `if (wt_reset_at && millis() - wt_reset_at < 500) return;` 挡掉，否则"清零"会
+  顺手变成"+1 杯"。
+- 提示行改成四档，让用户知道这一页现在能干什么：
+
+| 情形 | 文案 |
+|---|---|
+| 刚清零（1.5 秒内） | `count cleared - starting over` |
+| 到点（`wt_open`） | `tap to log a cup` |
+| 常态 | `tap to log a cup  ·  hold to reset` |
+| 关了提醒 | `give yourself a nudge: 45 min` |
+
+网页预览（`virtual_screen.html`）同步了同一套：`waterReset()`、`resetAt` 的 500ms
+冷却、四档文案，以及 `pointerdown` 里 `ui.page === 0` 的 700ms 长按分支。
+
+### 36.5 验证
+
+```
+#dump（热抓，COM8）
+- label 314,26 38x16 "86%"                              ← 顶栏电量（右对齐到 352）
+- label -960,344 480x15 "tap to log a cup  ·  hold to reset"   ← 喝水页（第 0 页在 -960）
+[lvgl] mem used 85912 / 98304  free 12392  biggest 12368  frag 1%   ← 加了 5 个对象后的余量
+```
+
+`#dump` 会把所有 tile 的对象都打出来（没显示的 tile 是负坐标），所以一次 dump 就能
+同时核对六页版面 —— 只要知道页宽 480、页码 n 的页在 `x = -480*(2-n)`。

@@ -46,6 +46,8 @@ static char   g_line[1536];
 static size_t g_line_len = 0;
 static uint32_t g_frames = 0, g_bad = 0;
 
+static void bench_run();   // 定义在 loop() 上面
+
 static void poll_serial() {
   while (Serial.available() > 0) {
     int c = Serial.read();
@@ -57,6 +59,8 @@ static void poll_serial() {
           // 调试命令：整行不参与协议解析，免得 "#dump" 被当成坏帧把 g_bad 抬高
           if (strcmp(g_line, "#dump") == 0) {
             ui_debug_dump();
+          } else if (strcmp(g_line, "#bench") == 0) {
+            bench_run();
           } else if (strcmp(g_line, "#ota") == 0) {
             // 调试用：等同在设置页点一下「Update firmware」。
             // 真机没法远程点屏幕，而 OTA 这条路（拉流→写分区→重启）必须真跑一遍
@@ -93,6 +97,9 @@ static void poll_serial() {
 // ---------------------------------------------------------------------------
 // 面板要求：重绘区域的起边向下取偶、止边向上取偶。
 // 少了这个，QSPI 推屏会出现撕裂和花边。
+// flush 统计：`#bench` 用它算帧间隔。平时只是几个加法。
+static volatile uint32_t fl_n = 0, fl_us_sum = 0, fl_us_max = 0;
+
 static void rounder_cb(lv_disp_drv_t *drv, lv_area_t *area) {
   if (area->x1 % 2 != 0) area->x1--;
   if (area->y1 % 2 != 0) area->y1--;
@@ -104,11 +111,16 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *px) 
   uint32_t w = (uint32_t)(area->x2 - area->x1 + 1);
   uint32_t h = (uint32_t)(area->y2 - area->y1 + 1);
 
+  uint32_t ft0 = micros();
 #if (LV_COLOR_16_SWAP != 0)
   gfx->draw16bitBeRGBBitmap(area->x1, area->y1, (uint16_t *)&px->full, w, h);
 #else
   gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)&px->full, w, h);
 #endif
+  uint32_t fd = micros() - ft0;
+  fl_n = fl_n + 1;
+  fl_us_sum = fl_us_sum + fd;
+  if (fd > fl_us_max) fl_us_max = fd;
   lv_disp_flush_ready(drv);
 }
 
@@ -369,7 +381,7 @@ void setup() {
   // 屏幕（C6 上 RST 为 -1：复位已经在上面用 ALDO3 做过了）
   bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
   gfx = new Arduino_CO5300(bus, LCD_RESET, 0 /*rotation*/, LCD_WIDTH, LCD_HEIGHT, 0, 0, 0, 0);
-  if (!gfx->begin()) {
+  if (!gfx->begin(BUDDY_QSPI_HZ)) {
     link_text("display: begin() failed");
   }
   gfx->setBrightness(180);
@@ -430,6 +442,45 @@ void setup() {
   ui_go(net_info()->paired ? UI_V_QUOTA : UI_V_PAIR);
 
   link_text("ready");
+}
+
+// 渲染测速：整屏重绘一次要多久（= 翻页动画每帧的成本），再起一次真动画量帧间隔。
+// 改 QSPI 时钟前后各跑一次就有对比 —— 屏幕不能回读，只能靠这种自测拿数据。
+static void bench_run() {
+  // 先空刷一次：第一遍要解码字形，算进去会偏大
+  lv_obj_invalidate(lv_scr_act());
+  lv_refr_now(NULL);
+
+  uint32_t t0 = micros();
+  lv_obj_invalidate(lv_scr_act());
+  lv_refr_now(NULL);
+  uint32_t full = micros() - t0;
+
+  fl_n = 0; fl_us_sum = 0; fl_us_max = 0;
+  uint32_t t1 = micros();
+  ui_bench_swipe();
+  // 一直跑到"连续 40ms 没有再推屏"为止：这才是手指抬起后画面停稳的用时。
+  uint32_t guard = millis();
+  uint32_t last_flush = millis();
+  uint32_t frames_at_settle = 0, settle_ms = 0;
+  while (millis() - guard < 1500) {
+    uint32_t before = fl_n;
+    lv_timer_handler();
+    if (fl_n != before) last_flush = millis();
+    if (millis() - last_flush > 40) {
+      settle_ms = millis() - guard;
+      frames_at_settle = fl_n;
+      break;
+    }
+    delay(1);
+  }
+  uint32_t span = micros() - t1;
+  Serial.printf("[bench] full %lu us (%.1f fps) | anim %lu frames / settle %lu ms / total %lu us, avg %lu us, max %lu us\n",
+                (unsigned long)full, full ? 1000000.0f / (float)full : 0.0f,
+                (unsigned long)(frames_at_settle ? frames_at_settle : fl_n),
+                (unsigned long)settle_ms, (unsigned long)span,
+                (unsigned long)(fl_n ? fl_us_sum / fl_n : 0),
+                (unsigned long)fl_us_max);
 }
 
 void loop() {

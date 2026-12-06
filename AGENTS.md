@@ -77,6 +77,16 @@ python .testenv\grab_dump_warm.py COM7 out.txt 16   # 先空等 16 秒再 dump
 **坑**：直接开 COM 口会按 DTR/RTS 复位设备，抓到的必然是开机空界面。
 必须用上面这个"热抓"脚本，否则你会误判成"UI 全没了"。
 
+**要量"卡不卡"就用 `#bench`**（串口发一行即可，等 `[net] sta up` 之后 10 秒再发）：
+
+```powershell
+python .testenv\bench.py COM7          # 自动等联网、发 #bench、打印结果
+```
+
+它先空刷一次热字形缓存，再量一次整屏 `lv_refr_now()`，然后自己发起一次带动画的
+翻页，统计帧数/平均/最大耗时。改渲染相关的东西前后各跑一次，别凭感觉说"快了"。
+（当前基线见 design.md §36。）
+
 电脑端：
 
 ```powershell

@@ -168,6 +168,101 @@ static void mk_head(lv_obj_t *p, int view) {
   lv_obj_clear_flag(hr, LV_OBJ_FLAG_SCROLLABLE);
 }
 
+// ---------------------------------------------------------------------------
+// 电量：挂在 lv_layer_top() 上，六页共用一份。
+//
+// 为什么不写进 mk_head()：每页一套就是 5 个对象 x 6 页 = 30 个，而 LVGL 堆只剩
+// 十几 KB；更要紧的是时钟页和详情页是整屏覆盖层，画在页面里的电量会被它们盖住。
+// 电量恰恰是"任何时候都该看得见"的东西，所以单独放最上层，只建一次。
+// 颜色沿用正文那套：充电绿、见底红、其余灰。
+// ---------------------------------------------------------------------------
+#define BAT_X  288          // 图标左边缘：胶囊在 368，右对齐到 352 刚好留 16px
+#define BAT_Y  29
+#define BAT_W  24
+#define BAT_H  13
+#define BAT_IN (BAT_H - 4)  // 内部填充高度（上下各 2px 描边）
+
+static lv_obj_t *bat_box, *bat_fill, *bat_bolt, *bat_lb;
+static int16_t   bat_pct = -2;   // -1 = 未知（没有电池 / PMU 没读上来）
+static int8_t    bat_chg = -1;
+
+static void build_batt(void) {
+  lv_obj_t *top = lv_layer_top();
+
+  bat_box = lv_obj_create(top);
+  lv_obj_set_size(bat_box, BAT_W, BAT_H);
+  lv_obj_set_pos(bat_box, BAT_X, BAT_Y);
+  lv_obj_set_style_radius(bat_box, 3, 0);
+  lv_obj_set_style_bg_opa(bat_box, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(bat_box, 1, 0);
+  lv_obj_set_style_border_color(bat_box, lv_color_hex(0x4B5563), 0);
+  lv_obj_set_style_border_opa(bat_box, LV_OPA_70, 0);
+  lv_obj_set_style_pad_all(bat_box, 0, 0);
+  lv_obj_clear_flag(bat_box, LV_OBJ_FLAG_SCROLLABLE);
+
+  bat_fill = lv_obj_create(bat_box);
+  lv_obj_set_pos(bat_fill, 2, 2);
+  lv_obj_set_size(bat_fill, 1, BAT_IN);
+  lv_obj_set_style_radius(bat_fill, 1, 0);
+  lv_obj_set_style_border_width(bat_fill, 0, 0);
+  lv_obj_set_style_bg_opa(bat_fill, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(bat_fill, LV_OBJ_FLAG_SCROLLABLE);
+
+  // 正极凸起
+  lv_obj_t *nub = lv_obj_create(top);
+  lv_obj_set_size(nub, 2, 5);
+  lv_obj_set_pos(nub, BAT_X + BAT_W, BAT_Y + 4);
+  lv_obj_set_style_radius(nub, 1, 0);
+  lv_obj_set_style_border_width(nub, 0, 0);
+  lv_obj_set_style_bg_color(nub, lv_color_hex(0x4B5563), 0);
+  lv_obj_set_style_bg_opa(nub, LV_OPA_70, 0);
+  lv_obj_clear_flag(nub, LV_OBJ_FLAG_SCROLLABLE);
+
+  // 充电时的闪电：直接画在电量格上（图标只有 24x13，字号撑不下一个符号）
+  static lv_point_t bolt[] = {{6, 0}, {2, 5}, {5, 5}, {2, 9}};
+  bat_bolt = lv_line_create(top);
+  lv_obj_set_size(bat_bolt, 9, 10);
+  lv_obj_set_pos(bat_bolt, BAT_X + 8, BAT_Y + 2);
+  lv_obj_set_style_line_width(bat_bolt, 2, 0);
+  lv_obj_set_style_line_rounded(bat_bolt, true, 0);
+  lv_obj_set_style_line_color(bat_bolt, lv_color_hex(0x050505), 0);
+  lv_line_set_points(bat_bolt, bolt, 4);
+  lv_obj_clear_flag(bat_bolt, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(bat_bolt, LV_OBJ_FLAG_SCROLLABLE);
+
+  // "78%"：右对齐到胶囊左侧 16px（352）
+  bat_lb = mk_label(top, &lv_font_montserrat_14, C_DIM, "", 314, 26);
+  lv_obj_set_width(bat_lb, 38);
+  lv_obj_set_style_text_align(bat_lb, LV_TEXT_ALIGN_RIGHT, 0);
+
+  bat_pct = -2;   // 强制第一次一定重画
+}
+
+static void batt_apply(void) {
+  const NetInfo *ni = net_info();
+  int  pct = (ni->batt == 255) ? -1 : (int)ni->batt;
+  bool chg = ni->charging;
+  if (pct == bat_pct && (int8_t)chg == bat_chg) return;
+  bat_pct = (int16_t)pct;
+  bat_chg = chg ? 1 : 0;
+  if (!bat_box) return;
+
+  uint32_t col = chg ? C_OK : (pct < 0 ? C_MUTED : (pct <= 15 ? 0xEF4444 : C_DIM));
+
+  int wfill = pct <= 0 ? 0 : (BAT_W - 4) * pct / 100;
+  if (pct > 0 && wfill < 1) wfill = 1;
+  lv_obj_set_width(bat_fill, (lv_coord_t)wfill);
+  lv_obj_set_style_bg_color(bat_fill, lv_color_hex(col), 0);
+  show(bat_fill, wfill > 0);
+  show(bat_bolt, chg);
+
+  char b[8];
+  if (pct < 0) snprintf(b, sizeof(b), "--");
+  else         snprintf(b, sizeof(b), "%d%%", pct);
+  lv_label_set_text(bat_lb, b);
+  lv_obj_set_style_text_color(bat_lb, lv_color_hex(col), 0);
+}
+
 // 分区小标题（10 号大写灰字）。left=false 对齐右边界，用来放"窗口/计数"这类元信息。
 static lv_obj_t *mk_section(lv_obj_t *p, const char *text, bool right) {
   lv_obj_t *l = lv_label_create(p);
@@ -556,6 +651,14 @@ static uint32_t wt_hide_at;                      // 这一屏什么时候自己�
 static uint16_t wt_cups;
 static uint16_t wt_day = 0xFFFF;                 // tm_yday；0xFFFF = 还没对上时间
 static int16_t  wt_state_key = -999;             // 状态行上一帧的文字档位（省重复排版）
+
+// 长按清零的状态（见下面 water_press_cb 前的注释）
+#define WT_HOLD_MS   700
+#define WT_HOLD_SLOP 18
+static uint32_t   wt_pr_at;
+static lv_point_t wt_pr_pt;
+static bool       wt_pr_ok, wt_held;
+static uint32_t   wt_reset_at;   // 刚清零的时刻：提示行短暂改口
 static uint16_t wt_cups_shown = 0xFFFF;          // 杯数上一帧的值（同上）
 static uint8_t  wt_every_shown = 0xFF;
 static uint8_t  wt_hint_shown = 0xFF;
@@ -657,12 +760,15 @@ static void water_paint() {
                                 lv_color_hex(wt_open ? WATER_COL : C_MUTED), 0);
   }
   if (wt_hint_lb) {
-    uint8_t hk = wt_open ? 2 : (wt_every ? 1 : 0);
+    // 3 = 刚清零（1.5 秒内），2 = 提醒到点了，1 = 常态，0 = 提醒关掉了
+    uint8_t hk = (wt_reset_at && millis() - wt_reset_at < 1500) ? 3
+                 : (wt_open ? 2 : (wt_every ? 1 : 0));
     if (hk != wt_hint_shown) {
       wt_hint_shown = hk;
-      lv_label_set_text(wt_hint_lb, hk == 2 ? "tap to log a cup"
-                                            : (hk ? "tap anywhere to log a cup"
-                                                  : "give yourself a nudge: 45 min"));
+      lv_label_set_text(wt_hint_lb, hk == 3 ? "count cleared - starting over"
+                                   : hk == 2 ? "tap to log a cup"
+                                   : hk == 1 ? "tap to log a cup  \u00b7  hold to reset"
+                                             : "give yourself a nudge: 45 min");
     }
   }
 }
@@ -676,8 +782,54 @@ static void water_show() {
   ui_go(UI_V_WATER);
 }
 
+// 长按 = 把今天的杯数清零（换天是自动的，但记错了只能靠这个救）。
+// 实现和番茄钟一致：tileview 会抢走滚动，LVGL 的 LONG_PRESSED 永远发不出来，
+// 所以按下记起点、PRESSING 里自己比时间 + 位移。原因见 design.md §34。
+static void water_reset_do() {
+  wt_cups = 0;
+  water_save();
+  wt_open = false;
+  wt_reset_at = millis();
+  wt_cups_shown = 0xFFFF;     // 强迫重画杯数
+  wt_state_key = -999;        // 强迫重排状态行
+  if (wt_every) wt_due = millis() + (uint32_t)wt_every * 60000UL;
+  water_paint();
+}
+
+static void water_press_cb(lv_event_t *e) {
+  (void)e;
+  wt_pr_at = millis();
+  wt_held = false;
+  lv_indev_t *ind = lv_indev_get_act();
+  wt_pr_ok = ind != NULL;
+  if (ind) lv_indev_get_point(ind, &wt_pr_pt);
+}
+
+static void water_pressing_cb(lv_event_t *e) {
+  (void)e;
+  if (wt_held) return;
+  if (millis() - wt_pr_at < WT_HOLD_MS) return;
+  if (wt_pr_ok) {
+    // 手指在滑页：这次按下不算长按（否则一边翻页一边清杯数，很莫名）
+    lv_indev_t *ind = lv_indev_get_act();
+    lv_point_t pt;
+    if (ind) {
+      lv_indev_get_point(ind, &pt);
+      int dx = (int)pt.x - (int)wt_pr_pt.x;
+      int dy = (int)pt.y - (int)wt_pr_pt.y;
+      if (dx < 0) dx = -dx;
+      if (dy < 0) dy = -dy;
+      if (dx > WT_HOLD_SLOP || dy > WT_HOLD_SLOP) return;
+    }
+  }
+  wt_held = true;
+  water_reset_do();
+}
+
 static void water_ack_cb(lv_event_t *e) {
   (void)e;
+  // 长按清零后 LVGL 还会补一个 CLICKED，别又记上一杯
+  if (wt_reset_at && millis() - wt_reset_at < 500) return;
   if (wt_cups < 999) wt_cups++;
   water_save();
   wt_state_key = -999;                 // 强迫下一帧重排状态行
@@ -750,7 +902,10 @@ static lv_obj_t *build_water(lv_obj_t *parent) {
   lv_obj_set_width(wt_set_lb, 220);
   lv_obj_set_style_text_align(wt_set_lb, LV_TEXT_ALIGN_RIGHT, 0);
 
-  // 点整页 = 记一杯。tileview 里的 CLICKED 只在没被当成滑页时发，符合预期
+  // 点整页 = 记一杯；按住 700ms 不动 = 清零。tileview 里的 CLICKED 只在没被
+  // 当成滑页时发，符合预期；长按得自己算（原因见 water_reset_do 上面的注释）。
+  lv_obj_add_event_cb(p, water_press_cb, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(p, water_pressing_cb, LV_EVENT_PRESSING, NULL);
   lv_obj_add_event_cb(p, water_ack_cb, LV_EVENT_CLICKED, NULL);
 
   // 一杯水：细线画的玻璃杯，里面两道水面（点坐标是相对 line 对象左上角的）
@@ -2228,6 +2383,8 @@ void ui_init() {
   pan_detail = build_detail();
   // 时钟页同一层，建在详情之后（后建的画在上面）；两者互斥，detail 开着就不弹
   pan_clock = build_clock();
+  // 最后建：层里后建的在上，电量要压住时钟/详情这两个整屏覆盖层
+  build_batt();
   water_paint();
 
   // 把 LVGL 堆的余量打出来：这一屏的控件都是开机就建好的（不在滑动时才建），
@@ -2472,6 +2629,7 @@ void ui_tick(const Buddy *m) {
 
   // 胶囊要看"距离上一帧多久"，所以不跟着帧走，自己每 tick 更新
   if (slow) hdr_apply(m);
+  if (slow) batt_apply();
   if (slow) clock_tick(m);
   if (slow) settings_tick();   // 设置页的 OTA 状态行
   pomo_tick();   // 自己的计时器：每 tick 比一次 millis，不碰网络
@@ -2679,6 +2837,15 @@ static void dump_one(lv_obj_t *o, int depth) {
 
   uint32_t n = lv_obj_get_child_cnt(o);
   for (uint32_t i = 0; i < n; i++) dump_one(lv_obj_get_child(o, i), depth + 1);
+}
+
+// 测试用：起一次带动画的翻页（`#bench` 里量帧率用）。
+// 真机上没法让用户配合"现在划一下"，只能自己动。
+void ui_bench_swipe(void) {
+  if (!tv) return;
+  int v = (ui_view() + 1) % UI_V_COUNT;
+  // 8.4 没有 lv_tileview_set_tile()，滚动到对应列等价（tile 宽 = 屏宽）
+  lv_obj_scroll_to_x(tv, (lv_coord_t)(v * LCD_WIDTH), LV_ANIM_ON);
 }
 
 void ui_debug_dump() {
