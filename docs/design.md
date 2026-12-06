@@ -421,17 +421,17 @@ cursor-buddy/
 ### 常用命令
 ```bat
 :: 桥接服务（无板时自动 mock，网页可用）
-C:/Python313/python.exe cursor-buddy\bridge\agentdeck_bridge.py --port COM7
+python cursor-buddy\bridge\agentdeck_bridge.py --port COM7
 
 :: 编译
-C:/Python313/python.exe -m platformio run -d cursor-buddy\firmware
+python -m platformio run -d cursor-buddy\firmware
 
 :: 烧录
-C:/Python313/python.exe -m platformio run -d cursor-buddy\firmware -t upload --upload-port COM7
+python -m platformio run -d cursor-buddy\firmware -t upload --upload-port COM7
 
 :: hooks 装卸
-C:/Python313/python.exe cursor-buddy\bridge\hooks_install.py --status
-C:/Python313/python.exe cursor-buddy\bridge\hooks_install.py --remove
+python cursor-buddy\bridge\hooks_install.py --status
+python cursor-buddy\bridge\hooks_install.py --remove
 ```
 
 ---
@@ -459,17 +459,17 @@ cursor-buddy/
 ### 常用命令
 ```bat
 :: 桥接服务（无板时自动 mock，网页可用）
-C:/Python313/python.exe cursor-buddy\bridge\agentdeck_bridge.py --port COM7
+python cursor-buddy\bridge\agentdeck_bridge.py --port COM7
 
 :: 编译
-C:/Python313/python.exe -m platformio run -d cursor-buddy\firmware
+python -m platformio run -d cursor-buddy\firmware
 
 :: 烧录
-C:/Python313/python.exe -m platformio run -d cursor-buddy\firmware -t upload --upload-port COM7
+python -m platformio run -d cursor-buddy\firmware -t upload --upload-port COM7
 
 :: hooks 装卸
-C:/Python313/python.exe cursor-buddy\bridge\hooks_install.py --status
-C:/Python313/python.exe cursor-buddy\bridge\hooks_install.py --remove
+python cursor-buddy\bridge\hooks_install.py --status
+python cursor-buddy\bridge\hooks_install.py --remove
 ```
 
 ---
@@ -490,7 +490,7 @@ firmware\build.cmd -e amoled216s3   :: 编译 S3 版
 firmware\flash.cmd COM7          :: 烧录（默认 C6）
 firmware\flash.cmd COM7 s3       :: 烧录 S3 版
 ```
-脚本内部固定 `PLATFORMIO_CORE_DIR=C:/Users/zhang/.pio-core-c3`，不依赖当前 shell 类型。
+脚本内部用 `PLATFORMIO_CORE_DIR`（默认 `%USERPROFILE%\.pio-core-c3`），不依赖当前 shell 类型。
 **C6 还需要 riscv32-esp-elf 14.2.0 工具链**（`-std=gnu++2b` 要 GCC 13+，Arduino 2.x 时代的 8.4.0 不行）。
 
 ### 为什么单独一个 core 目录

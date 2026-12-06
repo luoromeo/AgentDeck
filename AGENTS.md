@@ -127,3 +127,23 @@ storages），所以"在屏幕上点头就批准"需要绕路（推前台/发按
 - 一次提交只做一件事，message 写"为什么"，不写"改了哪些行"。
 - 别提交 `firmware/src/fonts/*.c`、`.pio/`、`bridge/dist/`、`bridge/build/`。
 - 动过界面就带一张 `docs/screens/*.png` 的更新（虚拟屏截图即可）。
+
+## 重新生成 docs/screens 里的图
+
+截图是**网页虚拟屏**渲的，不是真机。两个查询参数专为这件事留：
+
+- `?fake=1` —— 换成一整套脱敏样本数据（真实会话标题里带项目名和工作目录，截图
+  直接公开不合适）；
+- `?shot=1` —— 只留 480×480 那块屏（去掉边框和右侧面板），截出来正好是屏。
+
+```powershell
+$edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+$base = "file:///<repo>/bridge/virtual_screen.html"
+& $edge --headless=new --disable-gpu --hide-scrollbars --no-first-run `
+  --user-data-dir="$env:TEMP\edgeshot" --virtual-time-budget=3000 `
+  --window-size=480,480 --screenshot="docs\screens\quota-live.png" `
+  "$base?page=2&fake=1&shot=1"
+```
+
+页码：0 Water / 1 Pomodoro / 2 Quota / 3 Tasks / 4 Devices / 5 Settings，
+另外 `&pomo=run` 看正计时、`&cups=3` 定杯数。

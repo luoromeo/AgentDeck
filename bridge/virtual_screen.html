@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -18,6 +18,10 @@
     position: relative;
   }
   #screen { width: 480px; height: 480px; border-radius: 34px; display: block; background: #000; }
+  /* ?shot=1：只留这块 480×480 的屏，用来生成 docs/screens/ 里的存档图 */
+  html.shot, html.shot body { padding: 0; background: #000; overflow: hidden; }
+  html.shot .side, html.shot .bezel::after { display: none; }
+  html.shot .bezel { padding: 0; border-radius: 0; background: #000; box-shadow: none; }
   .bezel::after {
     content: ""; position: absolute; inset: 8px; border-radius: 40px;
     border: 1px solid rgba(255,255,255,.05); pointer-events: none;
@@ -209,6 +213,8 @@ let presetPair = false;
     presetPair = true;
   }
   if (q.get('page') !== null) ui.page = Math.max(0, Math.min(5, parseInt(q.get('page'), 10) || 0));
+  // ?shot=1 只留屏（配合无头浏览器截 480×480，见 docs/screens/）
+  if (q.get('shot') === '1') document.documentElement.classList.add('shot');
 }
 
 function font(size, weight) { g.font = (weight||600) + ' ' + size + 'px ' + M; }
@@ -946,6 +952,28 @@ const DEMO_SESSION = {
   label: 'photo-dedup', s: 'work', a: 'SHELL', d: 'python -m pytest tests/test_verify.py',
   e: 95, n: 1, m: 'opus-4.5', x: '', sid: 'demo', ag: 'cu',
 };
+// ?fake=1：给文档截图用的一整套脱敏样本。真实会话标题里带项目名和工作目录，
+// 截图直接公开不合适；只在预览里生效，正常打开还是走 /state 的真数据。
+const FAKE = new URLSearchParams(location.search).get('fake') === '1';
+const FAKE_STATE = {
+  agg: 'work', total: 3, needs: 1, connected: true,
+  sessions: [
+    { label: 'photo-dedup', s: 'work', a: 'SHELL',
+      d: 'python -m pytest tests/test_verify.py -q', e: 412, n: 12,
+      m: 'opus-4.5', x: '', sid: 'a1b2c3d4', ag: 'cu' },
+    { label: '设置页加自动保存', s: 'wait', a: '等你确认',
+      d: '这个 diff 可以写进 ui.cpp 吗？', e: 96, n: 4,
+      m: 'gpt-5', x: '', sid: 'e5f6a7b8', ag: 'ds' },
+    { label: '整理构建文档', s: 'work', a: '编辑 docs/setup.md',
+      d: '补一节“换电脑怎么搭环境”', e: 73, n: 2,
+      m: 'sonnet-4.5', x: '', sid: 'c9d0e1f2', ag: 'wb' },
+  ],
+  quota: { connected: true, items: [
+    { name: 'CURSOR',    pct: 57, value: '57%',           sub: 'resets in 4d 20h' },
+    { name: 'WORKBUDDY', pct: 34, value: '101.4k / 300k', sub: 'context · fullest of 2 sessions' },
+    { name: 'DSH',       pct: -1, value: '¥8.54',         sub: 'balance · available' },
+  ] },
+};
 const DEMO_QUOTA = (() => {
   if (!DEMO) return null;
   const hist = [];
@@ -1060,6 +1088,7 @@ async function pollState() {
   } catch (e) {
     st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] } };
   }
+  if (FAKE) { st = JSON.parse(JSON.stringify(FAKE_STATE)); lastOk = Date.now(); }
   if (DEMO_QUOTA) st.quota = DEMO_QUOTA;
   if (ONE) { st.sessions = [DEMO_SESSION]; st.total = 1; st.needs = 0; st.agg = 'work'; }
   // ?detail=1：走查详情页用（真机要手指点一下，预览没法真去点）。只自动开一次，
