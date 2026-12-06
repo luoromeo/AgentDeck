@@ -87,3 +87,15 @@ docs/       设计文档（design.md）、环境配置（setup.md）、截图
   几乎一样但固件**不可互换**，刷之前看丝印。
 - `firmware/src/fonts/*.c` 是生成物（约 15MB），不入库；首次构建前先跑 `firmware\gen_fonts.cmd`。
 - OTA 要求电脑和板子在同一局域网、且电脑端应用在跑；跨网段/只连 AP 时拉不到固件。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 luoromeo —— 随便用、随便改，保留版权声明即可。
+
+仓库里还带着几份第三方代码，各自遵守自己的许可证：
+
+- `firmware/tools/node_modules/lv_font_conv/`（字模生成器，MIT，自带 `LICENSE`）——
+  为了新机器不用联网 `npm i` 才入库的；
+- 固件依赖（LVGL、XPowersLib、Arduino_GFX 等）由 PlatformIO 按 `lib_deps` 拉取，不入库；
+- `firmware/src/fonts/*.c` 由本机系统字体（微软雅黑/等线）生成，**不入库**，
+  因为字模版权随字体走。你自己生成的那份只在本机用。
