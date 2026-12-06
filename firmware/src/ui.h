@@ -38,6 +38,12 @@ typedef void (*ui_bright_cb)(int v);
 void ui_on_brightness(ui_bright_cb cb);
 int  ui_brightness();
 
+// OTA 进度（0~100）：下载期间 net.cpp 用它刷新设置页那一行。
+// 内部会顺手催一次 lv_timer_handler()——那段时间 loop 被卡住，不催就一直是 0%。
+void ui_ota_progress(int pct);
+// OTA 结果/提示的一句话（"installed - rebooting" / "update failed - see serial"）
+void ui_ota_note(const char *msg);
+
 // 调试：把当前屏幕上的控件树连几何一起打到串口（`#dump` 触发）。
 // 这块屏是 QSPI 只写、没有回读，屏幕截图在硬件上不成立；控件树 + 坐标是能拿到的
 // 唯一"照片"，重叠、越界、字号太小都能从坐标里直接算出来。见 §34。

@@ -55,8 +55,21 @@ static void poll_serial() {
         g_line[g_line_len] = '\0';
         if (g_line[0] == '#') {
           // 调试命令：整行不参与协议解析，免得 "#dump" 被当成坏帧把 g_bad 抬高
-          if (strcmp(g_line, "#dump") == 0) ui_debug_dump();
-          else Serial.printf("#? %s\n", g_line);
+          if (strcmp(g_line, "#dump") == 0) {
+            ui_debug_dump();
+          } else if (strcmp(g_line, "#ota") == 0) {
+            // 调试用：等同在设置页点一下「Update firmware」。
+            // 真机没法远程点屏幕，而 OTA 这条路（拉流→写分区→重启）必须真跑一遍
+            // 才算验证过 —— 一条串口命令比"让用户点一下然后猜"可靠。
+            if (g_model.ota_url[0]) {
+              Serial.printf("[ota] manual trigger %s\n", g_model.ota_url);
+              net_ota_begin(g_model.ota_url, g_model.ota_ver);
+            } else {
+              Serial.println("[ota] no url yet: bridge 没广告 otv/ota，或还没收到帧");
+            }
+          } else {
+            Serial.printf("#? %s\n", g_line);
+          }
         } else if (proto_feed(g_line, &g_model)) {
           g_frames++;
           g_last_frame = millis();
@@ -132,6 +145,8 @@ static uint32_t tp_press_ms;         // 这次按下的起点
 static uint32_t tp_rel_ms;           // 上次报给 LVGL 的松手时刻
 static uint32_t tp_blank_max;        // 诊断：这次按下期间最长空档
 
+static void activity();   // 息屏逻辑在下面（on_bright 之后），这里先声明
+
 static void touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
   int16_t xs[2] = {0, 0}, ys[2] = {0, 0};
   uint8_t n = touch.getPoint(xs, ys, 1);
@@ -151,6 +166,7 @@ static void touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
   if (raw && !tp_raw) {          // 原始按下：开始候选
     tp_press_ms = now;
     tp_blank_max = 0;
+    activity();                  // 息屏时点一下就是"我要看"，顺手唤醒
   }
   tp_raw = raw;
 
@@ -211,6 +227,78 @@ static void on_net_pair(bool paired) {
 
 static void on_bright(int v) { if (gfx) gfx->setBrightness((uint8_t)v); }
 
+// ---------------------------------------------------------------------------
+// 电源键（KEY = GPIO10）与息屏
+//
+// PWR 那颗键归 AXP2101 管：接电默认开机、长按断电、单击开机，固件插不上手。
+// 能自定义的是旁边这颗 KEY，这里给它两个动作：
+//   短按  → 息屏 / 点亮（半夜想看一眼时间，不想整屏亮起来刺眼）
+//   长按 1.5s → 干净关机（pmu.shutdown()；插着 USB 时关不掉，会重新上电）
+//
+// 息屏不是只把亮度调 0：面板在 0 亮度下照样吃电，而且 LVGL 还在按脏区推屏。
+// 所以息屏时把背光降到 0，并把 loop 里的 lv_timer_handler 降到 ~8Hz
+// （不能彻底停：触摸读取在 LVGL 的 indev 里，停了就永远点不亮）。
+// ---------------------------------------------------------------------------
+#define KEY_HOLD_MS     1500
+#define SCREEN_OFF_MS   (5 * 60 * 1000UL)   // 电池供电时，没人碰 5 分钟就灭
+
+static bool     g_pmu_ok = false;
+static bool     scr_on = true;
+static uint32_t act_at = 0;      // 最后一次"有人在用"的时刻
+static bool     key_low = false;
+static uint32_t key_at = 0;
+static bool     key_fired = false;
+
+static void screen_set(bool on) {
+  if (on == scr_on) return;
+  scr_on = on;
+  if (on) {
+    if (gfx) gfx->setBrightness((uint8_t)ui_brightness());
+    lv_timer_handler();          // 把灭屏这段攒下的脏区一次性推出去
+  } else {
+    if (gfx) gfx->setBrightness(0);
+  }
+  Serial.printf("[pwr] screen %s\n", on ? "on" : "off");
+}
+
+static void activity() {
+  act_at = millis();
+  if (!scr_on) screen_set(true);
+}
+
+static void key_tick() {
+  uint32_t now = millis();
+  int lv = digitalRead(PIN_KEY);
+
+  if (lv == LOW) {
+    if (!key_low) {
+      key_low = true;
+      key_at = now;
+    }
+    // 长按：关机。pmu.shutdown() 之后主循环不会再走，所以先灭屏再关。
+    if (!key_fired && now - key_at >= KEY_HOLD_MS) {
+      key_fired = true;
+      Serial.println("[pwr] key hold -> shutdown");
+      if (gfx) gfx->setBrightness(0);
+      delay(150);
+      if (g_pmu_ok) pmu.shutdown();
+      delay(300);
+      ESP.restart();             // shutdown 失败（插着 USB）时的兜底
+    }
+  } else if (key_low) {
+    key_low = false;
+    if (!key_fired && now - key_at >= 20) {
+      screen_set(!scr_on);
+      act_at = now;
+    }
+  }
+
+  // 电池供电 + 5 分钟没人碰 → 自动灭屏。插着 USB 不灭：那时候屏是给旁边的人看的。
+  if (scr_on && g_pmu_ok && !pmu.isVbusIn() && now - act_at > SCREEN_OFF_MS) {
+    screen_set(false);
+  }
+}
+
 // 从设置页清掉 WiFi 凭证：下次上电直接进配网热点
 void buddy_forget_wifi() {
   Preferences p;
@@ -241,6 +329,7 @@ void setup() {
   // S3 版面板有自己的 RST 脚；C6 版没有，ALDO3 就是它的电源+复位开关 ——
   // 官方 Arduino 示例也是先 Custom_PmicPortInit() 再 new DisplayPort()。
   bool pmu_ok = pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
+  g_pmu_ok = pmu_ok;
   if (!pmu_ok) {
     link_text("pmu: not found (continuing)");
   } else {
@@ -251,6 +340,12 @@ void setup() {
     pmu.setALDO3Voltage(3300);   // 屏幕
     pmu.setALDO4Voltage(3300);
   }
+
+  // 电源键：KEY 按下接地（内部上拉）。读完立刻记一次"有人在用"，
+  // 免得开机那一刻 act_at 还是 0，5 分钟后立刻自动灭屏。
+  pinMode(PIN_KEY, INPUT_PULLUP);
+  act_at = millis();
+  Serial.printf("[pwr] pmu=%d key=%d\n", (int)pmu_ok, digitalRead(PIN_KEY));
 
 #if BUDDY_LCD_RST_VIA_PMU
   // 面板复位：断电 -> 上电 -> 等面板内部稳压和初始化
@@ -349,6 +444,13 @@ void loop() {
     if (pct <= 100) net_set_battery(pct, pmu.isCharging());
   }
 
-  lv_timer_handler();
+  key_tick();
+
+  // 息屏时降频重绘（见 PWR_BLOCK 的注释：不能彻底停，触摸唤醒靠这口饭）
+  static uint32_t lv_at = 0;
+  if (scr_on || millis() - lv_at > 120) {
+    lv_at = millis();
+    lv_timer_handler();
+  }
   delay(3);
 }

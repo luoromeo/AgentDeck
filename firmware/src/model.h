@@ -76,6 +76,12 @@ struct Buddy {
   Quota    q[BUDDY_MAX_QUOTA];
   uint8_t  qn;        // 实际配额条数（0 = 桥接还没采到）
 
+  // OTA：电脑在每帧里广告自己挂的固件地址（ota）和这一版的构建戳（otv）。
+  // 设备只在用户点「Update firmware」时才去拉；otv 用来判断"是不是已经最新"。
+  // 都是桥接的可选键，老桥接不发 → 空串 → 设置页显示 no computer。
+  char     ota_url[96];
+  char     ota_ver[20];
+
   // 走势线：每个样本存四家的 pct，-1 表示当时没采到（或没有分母）。
   // 40×4 = 160 字节，比一条图表的开销小得多，所以放模型里而不是另开缓存。
   int8_t   hist[BUDDY_MAX_QUOTA][BUDDY_HIST_N];

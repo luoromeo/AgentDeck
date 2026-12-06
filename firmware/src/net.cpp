@@ -7,6 +7,7 @@
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -522,8 +523,130 @@ void net_pair_submit(int idx, const char *code) {
 }
 
 // ---------------------------------------------------------------------------
+// OTA
+//
+// 方向：**设备拉**（HTTPClient GET），不是电脑推。理由：
+//   * 设备只有一个 WebServer，接 4MB 的请求体得自己流式读 + 定长校验；
+//     HTTPClient 拉流是现成的，Update.write() 直接吃流。
+//   * 电脑侧 /fw.bin 只是把 .pio/build/.../firmware.bin 原样吐出来，没有状态。
+//
+// 为什么不在收到帧时自动刷：桥接每秒推一帧，电脑那边一重编译就会刷屏，
+// 而刷到一半断网 = 变砖。多点一下「Update firmware」是值得的。
+// ---------------------------------------------------------------------------
+static bool g_ota_want = false;
+static bool g_ota_busy = false;
+static char g_ota_url[128];
+static char g_ota_stamp[24];
+static char g_ota_have[24];
+
+bool net_ota_busy() { return g_ota_busy; }
+const char *net_ota_installed() { return g_ota_have; }
+
+void net_ota_begin(const char *url, const char *stamp) {
+  if (!url || !*url || g_ota_busy) return;
+  snprintf(g_ota_url, sizeof(g_ota_url), "%s", url);
+  snprintf(g_ota_stamp, sizeof(g_ota_stamp), "%s", stamp ? stamp : "");
+  g_ota_want = true;
+  Serial.printf("[ota] queued %s\n", g_ota_url);
+}
+
+// 拉流 → 写 OTA 分区。整个过程把 loop 卡住 20~40 秒：
+// 这段时间里的重绘靠 ui_ota_progress() 手动催，桥接的推送会超时重试（无害）。
+static void ota_run() {
+  g_ota_want = false;
+  if (!info.sta) {
+    ui_ota_note("no wifi");
+    return;
+  }
+
+  g_ota_busy = true;
+  ui_ota_progress(0);
+
+  HTTPClient http;
+  http.setTimeout(20000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  bool ok = false;
+  int code = -1;
+
+  if (http.begin(g_ota_url)) {
+    code = http.GET();
+    int len = http.getSize();
+    Serial.printf("[ota] GET %d len %d\n", code, len);
+    if (code == 200 && len > 0 && Update.begin((size_t)len)) {
+      WiFiClient *s = http.getStreamPtr();
+      uint8_t *buf = (uint8_t *)malloc(2048);
+      size_t done = 0;
+      int last = -1;
+      while (buf && done < (size_t)len) {
+        size_t want = (size_t)len - done;
+        if (want > 2048) want = 2048;
+        size_t got = s->readBytes(buf, want);
+        if (!got) break;
+        if (Update.write(buf, got) != got) break;
+        done += got;
+        int pct = (int)((uint64_t)done * 100 / (uint64_t)len);
+        if (pct != last) {
+          last = pct;
+          ui_ota_progress(pct);
+        }
+        // 每块让一下：不 delay，IDLE 任务喂不到狗，20 秒的阻塞必然触发 WDT
+        delay(1);
+      }
+      if (buf) free(buf);
+      ok = (done == (size_t)len) && Update.end(true);
+      if (!ok) Serial.printf("[ota] write failed: %s\n", Update.errorString());
+    } else if (code == 200) {
+      Serial.printf("[ota] skip: len=%d begin=%s\n", len, Update.errorString());
+    }
+    http.end();
+  } else {
+    Serial.println("[ota] http.begin failed");
+  }
+
+  if (ok) {
+    prefs.putString("otv", g_ota_stamp);
+    snprintf(g_ota_have, sizeof(g_ota_have), "%s", g_ota_stamp);
+    Serial.println("[ota] ok -> restart");
+    ui_ota_progress(100);
+    ui_ota_note("installed - rebooting");
+    delay(1200);
+    ESP.restart();
+  }
+
+  g_ota_busy = false;
+  Serial.printf("[ota] failed (http %d)\n", code);
+  ui_ota_note("update failed - see serial");
+}
+
+static void h_ota() {
+  if (!th_check(bearer())) {
+    send_err(401, "bad_token", "token invalid");
+    return;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, server.arg("plain"))) {
+    send_err(400, "bad_frame", "bad json");
+    return;
+  }
+  const char *u = doc["u"] | "";
+  const char *v = doc["v"] | "";
+  if (!*u) {
+    send_err(400, "no_url", "u required");
+    return;
+  }
+  net_ota_begin(u, v);
+  send_json(200, "{\"ok\":true}");
+}
+
+// ---------------------------------------------------------------------------
 void net_begin() {
   prefs.begin("buddy", false);
+
+  {
+    // 上次 OTA 刷进来的构建戳：设置页拿它和桥接广告的 otv 比对，判断是否最新
+    String ov = prefs.getString("otv", "");
+    snprintf(g_ota_have, sizeof(g_ota_have), "%s", ov.c_str());
+  }
 
   uint8_t mac[6];
   WiFi.macAddress(mac);
@@ -556,6 +679,7 @@ void net_begin() {
   server.on("/api/state",  HTTP_POST, h_state);
   server.on("/api/revoke", HTTP_POST, h_revoke);
   server.on("/api/wifi",   HTTP_POST, h_wifi);
+  server.on("/api/ota",    HTTP_POST, h_ota);
   server.onNotFound(h_notfound);
 
   // 必须先声明才拿得到：ESP32 的 WebServer 只会把 collectHeaders() 里列出的
@@ -571,6 +695,7 @@ void net_begin() {
 
 void net_tick() {
   server.handleClient();
+  if (g_ota_want) ota_run();   // 阻塞 20~40 秒，期间屏幕由 ui_ota_progress 自己催
 
   wl_status_t st = WiFi.status();
   bool up = (st == WL_CONNECTED);

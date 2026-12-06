@@ -1572,18 +1572,76 @@ static void forget_evt(lv_event_t *e) {
   buddy_forget_wifi();
 }
 
+// ---------------------------------------------------------------------------
+// 设置页底部的 OTA 行
+//
+// 用户点这一行 → 设备去电脑拉 firmware.bin（见 net.cpp 的 ota_run）。
+// 右边那句话是唯一的状态显示，所以文案要短：tap to install / updating 42% /
+// up to date / no computer。
+// ---------------------------------------------------------------------------
+static lv_obj_t *st_ota_row, *st_ota_sub;
+static char      st_ota_txt[40];
+static uint32_t  st_ota_note_at;
+
+static void st_ota_set(const char *t) {
+  if (!st_ota_sub || !strcmp(st_ota_txt, t)) return;
+  snprintf(st_ota_txt, sizeof(st_ota_txt), "%s", t);
+  lv_label_set_text(st_ota_sub, st_ota_txt);
+}
+
+void ui_ota_progress(int pct) {
+  char b[24];
+  snprintf(b, sizeof(b), "updating %d%%", pct < 0 ? 0 : pct);
+  st_ota_set(b);
+  // 下载期间 loop 卡在 ota_run() 里，只有这里能刷新屏幕
+  lv_timer_handler();
+}
+
+void ui_ota_note(const char *msg) {
+  st_ota_note_at = millis();
+  st_ota_set(msg);
+  lv_timer_handler();
+}
+
+static void ota_evt(lv_event_t *e) {
+  (void)e;
+  if (net_ota_busy()) return;
+  const Buddy *m = g_m;
+  if (!m || !m->ota_url[0]) {
+    st_ota_note_at = millis();
+    st_ota_set("no computer");
+    return;
+  }
+  net_ota_begin(m->ota_url, m->ota_ver);
+  st_ota_set("starting...");
+}
+
+// 每 400ms 一次：不忙的时候才知道该显示哪一句。
+static void settings_tick() {
+  if (!st_ota_sub || net_ota_busy()) return;
+  // 刚失败/刚点过的那句话先留 4 秒，别被 "tap to install" 立刻盖掉
+  if (st_ota_note_at && millis() - st_ota_note_at < 4000) return;
+  const Buddy *m = g_m;
+  if (!m || !m->ota_url[0]) { st_ota_set("no computer"); return; }
+  if (m->ota_ver[0] && !strcmp(m->ota_ver, net_ota_installed())) {
+    st_ota_set("up to date");
+    return;
+  }
+  st_ota_set("tap to install");
+}
+
 static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_t *p = mk_page(parent);
 
   mk_head(p, UI_V_SETTINGS);
   mk_section(p, "SETTINGS", false);
 
-  mk_label(p, font_mix_18(), C_MUTED, "Brightness", 42, 104);
-  st_pct = mk_label(p, font_mix_18(), C_TEXT, "70", 380, 104);
+  mk_label(p, font_mix_18(), C_MUTED, "Brightness", 42, 96);
+  st_pct = mk_label(p, font_mix_18(), C_TEXT, "70", 380, 96);
 
   lv_obj_t *s = lv_slider_create(p);
   lv_obj_set_size(s, 396, 6);
-  lv_obj_set_pos(s, 42, 136);
+  lv_obj_set_pos(s, 42, 128);
   lv_slider_set_range(s, 40, 255);
   lv_slider_set_value(s, g_bright, LV_ANIM_OFF);
   lv_obj_set_style_bg_color(s, lv_color_hex(C_TRACK), LV_PART_MAIN);
@@ -1597,7 +1655,7 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   // 循环切换是最省事也最不会点错的控件）
   lv_obj_t *wrow = lv_obj_create(p);
   lv_obj_set_size(wrow, 396, 30);
-  lv_obj_set_pos(wrow, 42, 146);
+  lv_obj_set_pos(wrow, 42, 138);
   lv_obj_set_style_bg_opa(wrow, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(wrow, 0, 0);
   lv_obj_set_style_pad_all(wrow, 0, 0);
@@ -1614,25 +1672,49 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_set_pos(wt_row_lb, 200, 5);
   lv_label_set_text(wt_row_lb, "every 45 min");
 
-  mk_btn(p, 42, 184, 190, 48, "Forget WiFi", forget_evt, nullptr);
-  mk_btn(p, 248, 184, 190, 48, "Reboot", reboot_evt, nullptr);
+  mk_btn(p, 42, 176, 190, 48, "Forget WiFi", forget_evt, nullptr);
+  mk_btn(p, 248, 176, 190, 48, "Reboot", reboot_evt, nullptr);
 
   lv_obj_t *about = lv_obj_create(p);
-  lv_obj_set_size(about, 396, 128);
-  lv_obj_set_pos(about, 42, 252);
+  lv_obj_set_size(about, 396, 112);
+  lv_obj_set_pos(about, 42, 284);
   lv_obj_set_style_bg_color(about, lv_color_hex(C_CARD), 0);
   lv_obj_set_style_bg_opa(about, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(about, 16, 0);
   lv_obj_set_style_border_width(about, 0, 0);
+  lv_obj_set_style_pad_all(about, 0, 0);
   lv_obj_clear_flag(about, LV_OBJ_FLAG_SCROLLABLE);
 
-  mk_label(about, &lv_font_montserrat_16, C_TEXT, "AgentDeck", 20, 18);
+  mk_label(about, &lv_font_montserrat_16, C_TEXT, "AgentDeck", 20, 16);
   mk_label(about, &lv_font_montserrat_14, C_MUTED,
-           "firmware " BUDDY_FW_VERSION, 20, 44);
+           "firmware " BUDDY_FW_VERSION, 20, 38);
   mk_label(about, &lv_font_montserrat_14, C_MUTED,
-           BUDDY_CHIP_LABEL, 20, 66);
+           BUDDY_CHIP_LABEL, 20, 58);
   mk_label(about, &lv_font_montserrat_14, C_MUTED,
-           "bridge :8788   device :80", 20, 88);
+           "bridge :8788   device :80", 20, 78);
+
+  // OTA：整行可点，左边"是什么"、右边"现在到哪一步"
+  st_ota_row = lv_obj_create(p);
+  lv_obj_set_size(st_ota_row, 396, 40);
+  lv_obj_set_pos(st_ota_row, 42, 232);
+  lv_obj_set_style_bg_color(st_ota_row, lv_color_hex(C_CARD), 0);
+  lv_obj_set_style_bg_opa(st_ota_row, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(st_ota_row, 14, 0);
+  lv_obj_set_style_border_width(st_ota_row, 0, 0);
+  lv_obj_set_style_pad_all(st_ota_row, 0, 0);
+  lv_obj_clear_flag(st_ota_row, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(st_ota_row, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(st_ota_row, ota_evt, LV_EVENT_CLICKED, NULL);
+
+  mk_label(st_ota_row, font_mix_18(), C_TEXT, "Update firmware", 14, 10);
+  st_ota_sub = lv_label_create(st_ota_row);
+  lv_obj_set_style_text_font(st_ota_sub, font_mix_14(), 0);
+  lv_obj_set_style_text_color(st_ota_sub, lv_color_hex(C_MUTED), 0);
+  lv_obj_set_width(st_ota_sub, 200);
+  lv_obj_set_style_text_align(st_ota_sub, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_pos(st_ota_sub, 182, 12);
+  snprintf(st_ota_txt, sizeof(st_ota_txt), "checking...");
+  lv_label_set_text(st_ota_sub, st_ota_txt);
 
   mk_dots(p, UI_V_SETTINGS);
   return p;
@@ -2391,6 +2473,7 @@ void ui_tick(const Buddy *m) {
   // 胶囊要看"距离上一帧多久"，所以不跟着帧走，自己每 tick 更新
   if (slow) hdr_apply(m);
   if (slow) clock_tick(m);
+  if (slow) settings_tick();   // 设置页的 OTA 状态行
   pomo_tick();   // 自己的计时器：每 tick 比一次 millis，不碰网络
   water_tick();  // 同上；两者都只在 Slow 之外也要跑（到点要准）
 

@@ -1,4 +1,4 @@
-﻿# AgentDeck（原 Cursor Buddy）· 设计说明
+# AgentDeck（原 Cursor Buddy）· 设计说明
 
 > **2026-12-06 项目更名：Cursor Buddy → AgentDeck。** 这块屏早就不只服务 Cursor 了
 > （还有 WorkBuddy 和 DSH），名字里带厂商会越读越别扭。正文历史章节保留当时的名字，
@@ -1418,3 +1418,88 @@ if (strcmp(type, "st") != 0 && strcmp(type, "hb") != 0) return false;
 
 代价：松手判定统一晚 55ms。按钮点击、键盘输入都感觉不到；番茄钟 0.7 秒长按
 （`POMO_HOLD_MS`）走的是 `LV_EVENT_PRESSING`，坐标在保持窗口里不变，不受影响。
+
+## 35. OTA 与电源键（2026-12-06）
+
+### 为什么是"设备拉"而不是"电脑推"
+
+设备只有一个 `WebServer`，要收 4MB 的请求体就得自己流式读、自己校验长度；
+而 `HTTPClient` 拉流 + `Update.write()` 吃流是现成的一对。所以拆成两步：
+
+```
+POST /api/ota {"u": url, "v": stamp}   ← 只置标志，立刻返回
+net_tick() → ota_run()                 ← 真正下载在这里跑
+```
+
+不能在 WebServer 回调里跑 20~40 秒的下载：那会把 `handleClient()` 卡死，
+电脑侧所有推送一起超时。
+
+**也不自动刷**：桥接每秒推一帧，电脑那边一重编译，帧里的 `otv` 就变了；
+要是"看到新版本就刷"，重编译一次 = 屏幕自己刷一遍，刷到一半断网就是砖。
+所以升级必须由用户在设置页点一下（`Update firmware`）。
+
+### 协议（都是可选键，老桥接不发也能跑）
+
+| 键 | 方向 | 含义 |
+|---|---|---|
+| `ota` | PC → 设备 | `http://<PC 的局域网 IP>:8788/fw.bin` |
+| `otv` | PC → 设备 | 构建戳：`{文件大小:x}{mtime:x}`，用来判"是不是这一版" |
+
+设备刷成功后把 `otv` 写进 NVS（`buddy/otv`），下次比对得上就显示 `up to date`。
+桥接不在（或旧版没这两个键）→ 设置页显示 `no computer`，别的功能一点不受影响。
+
+### 分区表（`default_16MB.csv`，已确认有 OTA 槽）
+
+```
+otadata 0xe000/0x2000      app0 0x10000/0x640000
+app1    0x650000/0x640000  spiffs 0xc90000/0x360000
+```
+
+固件约 4.2MB，两个 6.5MB 的槽轮流用。`Update.begin(len)` 用 HTTP 的
+`Content-Length` 定长开刷，`Update.end(true)` 校验完才切分区，中途断网不会变砖。
+
+### 两个必须做对的细节
+
+- **每块 `delay(1)`**：下载时 loop 被卡住，IDLE 任务喂不到看门狗，20 秒必炸。
+- **进度靠手动催**：`ui_ota_progress()` 里自己调一次 `lv_timer_handler()`，
+  否则屏幕停在 0% 直到刷完重启（用户会以为死机）。
+
+### 电源键
+
+PWR 那颗键归 AXP2101：接电即开机、长按断电、单击开机，固件插不上手
+（微雪文档第 11 条）。能自定义的是旁边那颗 KEY（`PIN_KEY`，C6 是 GPIO10）：
+
+| 动作 | 行为 |
+|---|---|
+| 短按 | 息屏 / 点亮（背光降到 0） |
+| 长按 1.5s | `pmu.shutdown()` 干净关机（插着 USB 时关不掉） |
+
+息屏不是只把亮度调 0：LVGL 还在按脏区推屏。所以休息时把 `lv_timer_handler()`
+降到 ~8Hz —— **不能彻底停**：触摸读取挂在 LVGL 的 indev 上，停了就永远点不亮，
+只能拔电。触摸按下会先 `activity()` 唤醒、再交给 LVGL，所以"点一下亮屏"不会顺手
+点到底下的按钮。
+
+电池供电且 5 分钟没人碰 → 自动息屏（判据是 `pmu.isVbusIn()` 为假，插着 USB 不熄）。
+
+### 验证（这次是真跑过的）
+
+```
+[pwr] pmu=1 key=1                       ← PMU 在、KEY 悬空为高，没误触发长按
+[ota] manual trigger http://192.168.5.6:8788/fw.bin
+[ota] GET 200 len 4201568
+[ota] ok -> restart
+# 重启后 dump 设置页：Update firmware / up to date（NVS 里的 otv 对上了）
+```
+
+真机没法远程点屏幕，所以固件里留了 `#ota` 串口命令（等同点一下设置页那行）。
+这是**唯一**能验证 OTA 全链路的办法，别删。
+
+一个时序坑：重启后桥接要 10 秒左右才推成功第一帧，太早发 `#ota` 会得到
+`[ota] no url yet` —— 那是没数据，不是 bug。先 `#dump` 看到 `tap to install` 再发。
+
+### 顺带修掉的一个版式 bug
+
+设置页 About 卡的四行文字一直被推下去 16px、最后一行探出卡底：`lv_obj` 默认
+带 16px 内边距，而子项的坐标是按"卡左上角"写的。`#dump` 里看得很清楚
+（`obj 1482,284 396x112` 下面跟着 `label 1518,318`）。显式
+`lv_obj_set_style_pad_all(about, 0, 0)` 之后行距才对上网页预览的 300/322/342/362。

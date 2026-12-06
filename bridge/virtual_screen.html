@@ -728,26 +728,31 @@ function drawDevices() {
 function drawSettings() {
   stxt('SETTINGS', QX, 84, 10, '#6B7280', 'left', 500);
 
-  stxt('Brightness', 42, 117, 14, '#6B7280');
-  stxt(Math.round(ui.bright / 255 * 100) + '', 380, 117, 14, '#F5F5F5', 'right');
-  g.fillStyle = '#141414'; rrect(42, 136, 396, 6, 3); g.fill();
-  g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 136, 396 * ui.bright / 255, 6, 3); g.fill();
-  g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 139, 7, 0, 7); g.fill();
+  stxt('Brightness', 42, 96, 14, '#6B7280');
+  stxt(Math.round(ui.bright / 255 * 100) + '', 380, 96, 14, '#F5F5F5', 'right');
+  g.fillStyle = '#141414'; rrect(42, 128, 396, 6, 3); g.fill();
+  g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 128, 396 * ui.bright / 255, 6, 3); g.fill();
+  g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 131, 7, 0, 7); g.fill();
 
   // 喝水提醒：整行可点，30 / 45 / 60 / off 循环（设备上没有下拉框）
-  stxt('Water', 42, 164, 14, '#6B7280');
-  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 164, 14, '#F5F5F5', 'right');
+  stxt('Water', 42, 156, 14, '#6B7280');
+  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 156, 14, '#F5F5F5', 'right');
 
   [['Forget WiFi', 42], ['Reboot', 248]].forEach(([label, x]) => {
-    g.fillStyle = '#141414'; rrect(x, 184, 190, 48, 14); g.fill();
-    stxt(label, x + 95, 213, 14, 'rgba(255,255,255,.82)', 'center', 500);
+    g.fillStyle = '#141414'; rrect(x, 176, 190, 48, 14); g.fill();
+    stxt(label, x + 95, 205, 14, 'rgba(255,255,255,.82)', 'center', 500);
   });
 
-  g.fillStyle = '#0E0E0E'; rrect(42, 252, 396, 128, 16); g.fill();
-  stxt('AgentDeck', 62, 270, 14, '#F5F5F5');
-  stxt('firmware 0.3.0', 62, 296, 12, '#6B7280');
-  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 318, 12, '#6B7280');
-  stxt('bridge :8788   device :80', 62, 340, 12, '#4B5563');
+  // OTA：设备主动来电脑拉固件（firmware/src/net.cpp 的 ota_run）
+  g.fillStyle = '#141414'; rrect(42, 232, 396, 40, 14); g.fill();
+  stxt('Update firmware', 56, 257, 14, '#F5F5F5');
+  stxt('tap to install', 438, 259, 12, '#6B7280', 'right');
+
+  g.fillStyle = '#0E0E0E'; rrect(42, 284, 396, 112, 16); g.fill();
+  stxt('AgentDeck', 62, 300, 14, '#F5F5F5');
+  stxt('firmware 0.3.1', 62, 322, 12, '#6B7280');
+  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 342, 12, '#6B7280');
+  stxt('bridge :8788   device :80', 62, 362, 12, '#4B5563');
 
   dots(6, 5);
 }
