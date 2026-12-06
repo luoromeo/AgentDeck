@@ -1621,3 +1621,28 @@ if(t > SCROLL_ANIM_TIME_MAX) t = SCROLL_ANIM_TIME_MAX;
 
 `#dump` 会把所有 tile 的对象都打出来（没显示的 tile 是负坐标），所以一次 dump 就能
 同时核对六页版面 —— 只要知道页宽 480、页码 n 的页在 `x = -480*(2-n)`。
+
+### 36.6 设置页 OTA 行三态（顺手修的观感问题）
+
+OTA 刷完会自动重启，重启后**第一帧还没到**（WiFi 起来 + 桥接推一次要几秒到十几秒）。
+原来的判断是 `if (!m || !m->ota_url[0]) → "no computer"`，于是用户刚点完升级、
+盯着那一行看，看到的是 `no computer` —— 像是升级把连接弄坏了。
+
+现在按"有没有新鲜帧"分三档：
+
+| 情形 | 文案 |
+|---|---|
+| 上电 20 秒内、一帧都没收到 | `waiting for pc`（中性，不冤枉电脑也不瞎猜） |
+| 超过 15 秒没有新帧（`m->last_rx` 变旧），或从没收到过 | `no computer` |
+| 有新鲜帧但电脑没广告 `ota` | `waiting for pc` |
+| `otv` 与 NVS 里记的一致 | `up to date` |
+| 其它 | `tap to install` |
+
+顺带修掉一个旧毛病：原来只要收到过一次帧，`m->ota_url` 就一直留着，电脑关了那一行
+还念着 `up to date` / `tap to install`。现在用 `last_rx` 判新鲜度，超过 15 秒就退回
+`no computer`（和顶栏胶囊 LIVE/STALE/OFFLINE 用的是同一个 `last_rx`）。
+
+**一个容易误会的点**：用 USB 重刷之后，NVS 里的 `otv` 还停在上次 OTA 装的版本戳上，
+所以那一行会显示 `tap to install` —— 这不是 bug，它确实不知道"这次刷进去的就是电脑
+上那一份"（固件没法算自己分区的哈希，也没必要）。真想要 `up to date`，就在设置页点
+一次 OTA，它会重下一遍、写回新的 `otv`。
