@@ -1,0 +1,14 @@
+# AgentDeck 电脑端依赖
+#
+# 全部可选：代码里每一处 import 都有 try/except，缺了只掉对应功能，不会启动失败。
+# 但缺了下面这些，你能看到的东西会明显变少：
+#
+#   pyserial      - 通过 USB CDC 直接给设备推帧（不联网也能演示）。缺了只剩 WiFi 链路。
+#   pystray Pillow- 托盘图标（关窗口 = 最小化到托盘）。缺了窗口关掉就是退出。
+#   cryptography  - 解 Cursor 本地 JWT，读 Cursor 配额。缺了配额页只剩 WorkBuddy/DSH。
+#
+# 安装： python -m pip install -r bridge/requirements.txt
+pyserial>=3.5
+pystray>=0.19
+Pillow>=10.0
+cryptography>=41.0

@@ -1,0 +1,2617 @@
+// AgentDeck · 屏上 UI
+//
+// 形态：一块固件，不是桌面 + 应用。所以没有 launcher、没有图标、没有返回键。
+//
+//   未配对   -> 全屏就是配对码，只有这一屏
+//   配对成功 -> 进 Quota（各家额度），左右滑动切 Quota / Tasks / Devices / Settings
+//
+// 用 tileview 而不是多个 screen：左右滑动切换是这块圆角方屏最自然的交互，
+// 而且 tileview 只有一个 screen，省 LVGL 内存池（DMA 帧缓冲已占了 184KB 内部 RAM）。
+
+#include "ui.h"
+
+#include <Arduino.h>
+#include <lvgl.h>
+#include <stdio.h>
+#include <time.h>
+#include <Preferences.h>
+
+#include "net.h"
+#include "pin_config.h"
+#include "fonts/fonts.h"
+
+// 色值：与 bridge / 虚拟屏保持同一套
+static const uint32_t C_BG     = 0x000000;
+static const uint32_t C_TRACK  = 0x141414;
+static const uint32_t C_LINE   = 0x1F1F1F;
+static const uint32_t C_TEXT   = 0xF5F5F5;
+static const uint32_t C_DIM    = 0x9CA3AF;
+static const uint32_t C_MUTED  = 0x6B7280;
+static const uint32_t C_CARD   = 0x0E0E0E;
+static const uint32_t C_ACC    = 0xF59E0B;
+static const uint32_t C_OK     = 0x22C55E;
+
+static lv_obj_t *scr;
+static lv_obj_t *tv;                    // 已配对后的滑动页
+static lv_obj_t *tiles[UI_V_COUNT];
+static lv_obj_t *pan_pair;              // 未配对时的全屏配对页
+
+static ui_bright_cb g_bright_cb = nullptr;
+static int          g_bright = 180;
+
+// ---------------------------------------------------------------------------
+// 工具
+// ---------------------------------------------------------------------------
+static void show(lv_obj_t *o, bool on) {
+  if (!o) return;
+  if (on) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+  else    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+static lv_obj_t *mk_page(lv_obj_t *parent) {
+  lv_obj_t *p = lv_obj_create(parent);
+  lv_obj_set_size(p, 480, 480);
+  lv_obj_set_pos(p, 0, 0);
+  lv_obj_set_style_bg_opa(p, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(p, 0, 0);
+  lv_obj_set_style_pad_all(p, 0, 0);
+  lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+  return p;
+}
+
+static lv_obj_t *mk_label(lv_obj_t *parent, const lv_font_t *font, uint32_t col,
+                          const char *text, int x, int y) {
+  lv_obj_t *l = lv_label_create(parent);
+  lv_obj_set_style_text_font(l, font, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(col), 0);
+  lv_label_set_text(l, text ? text : "");
+  lv_obj_set_pos(l, x, y);
+  return l;
+}
+
+static lv_obj_t *mk_btn(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+                        lv_event_cb_t cb, void *ud) {
+  lv_obj_t *b = lv_obj_create(parent);
+  lv_obj_set_size(b, w, h);
+  lv_obj_set_pos(b, x, y);
+  lv_obj_set_style_bg_color(b, lv_color_hex(C_CARD), 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x1A1A1A), LV_STATE_PRESSED);
+  lv_obj_set_style_radius(b, 14, 0);
+  lv_obj_set_style_border_width(b, 1, 0);
+  lv_obj_set_style_border_color(b, lv_color_hex(C_LINE), 0);
+  lv_obj_set_style_pad_all(b, 0, 0);
+  lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+  if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+
+  lv_obj_t *l = lv_label_create(b);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_18, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(C_TEXT), 0);
+  lv_label_set_text(l, text);
+  lv_obj_center(l);
+  return b;
+}
+
+// 页脚三个点：告诉用户"还能往左右滑"
+static void mk_dots(lv_obj_t *parent, int idx) {
+  int n = UI_V_COUNT;
+  int gap = 13;
+  int x0 = 240 - (n - 1) * gap / 2 - 3;
+  for (int i = 0; i < n; i++) {
+    lv_obj_t *d = lv_obj_create(parent);
+    lv_obj_set_size(d, 7, 7);
+    lv_obj_set_pos(d, x0 + i * gap, 448);
+    lv_obj_set_style_radius(d, 4, 0);
+    lv_obj_set_style_border_width(d, 0, 0);
+    lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(d, lv_color_hex(i == idx ? C_TEXT : 0x2E2E2E), 0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 顶栏：四个页共用。品牌名 + 连接状态胶囊 + 分隔线。
+//
+// 胶囊不是装饰：它显示的是"屏幕离上一帧多久"，比任何图标都直接 —— 帧停了
+// 就是 STALE/OFFLINE，一眼能看出是设备掉线还是电脑那边没在跑。
+// ---------------------------------------------------------------------------
+#define HEAD_X  34
+#define HEAD_R  446
+#define HEAD_W  (HEAD_R - HEAD_X)
+#define HEAD_CY 62          // 分隔线
+
+static lv_obj_t *hdr_pill[UI_V_COUNT];
+static lv_obj_t *hdr_pill_lb[UI_V_COUNT];
+
+static void hdr_pill_cb(lv_event_t *e) {
+  (void)e;
+  if (ui_view() != UI_V_QUOTA) return;
+  Serial.println("[ui] pill tap -> pair page");
+  ui_go(UI_V_PAIR);
+}
+
+static void mk_head(lv_obj_t *p, int view) {
+  mk_label(p, font_mix_20(), C_TEXT, "AgentDeck", HEAD_X, 26);
+
+  lv_obj_t *b = lv_obj_create(p);
+  lv_obj_set_size(b, 78, 24);
+  lv_obj_set_pos(b, HEAD_R - 78, 24);
+  lv_obj_set_style_radius(b, 12, 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(b, 1, 0);
+  lv_obj_set_style_border_color(b, lv_color_hex(0x4B5563), 0);
+  lv_obj_set_style_border_opa(b, LV_OPA_50, 0);
+  lv_obj_set_style_pad_all(b, 0, 0);
+  lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+  // 胶囊可以点：配额页点它就回配对页。设备"配上了但令牌被拒"时屏上只会一直
+  // 等帧，没有别的入口能自救（只能拔电）；别的页面上误触不该把用户踢走。
+  lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(b, hdr_pill_cb, LV_EVENT_CLICKED, NULL);
+
+  lv_obj_t *l = lv_label_create(b);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(0x4B5563), 0);
+  lv_label_set_text(l, "OFFLINE");
+  lv_obj_center(l);
+
+  hdr_pill[view]    = b;
+  hdr_pill_lb[view] = l;
+
+  lv_obj_t *hr = lv_obj_create(p);
+  lv_obj_set_size(hr, HEAD_W, 1);
+  lv_obj_set_pos(hr, HEAD_X, HEAD_CY);
+  lv_obj_set_style_radius(hr, 0, 0);
+  lv_obj_set_style_border_width(hr, 0, 0);
+  lv_obj_set_style_pad_all(hr, 0, 0);
+  lv_obj_set_style_bg_color(hr, lv_color_hex(0x1A1A1A), 0);
+  lv_obj_set_style_bg_opa(hr, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(hr, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+// 分区小标题（10 号大写灰字）。left=false 对齐右边界，用来放"窗口/计数"这类元信息。
+static lv_obj_t *mk_section(lv_obj_t *p, const char *text, bool right) {
+  lv_obj_t *l = lv_label_create(p);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(right ? 0x3F444B : C_MUTED), 0);
+  lv_label_set_text(l, text);
+  if (right) {
+    lv_obj_set_width(l, 220);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(l, HEAD_R - 220, 74);
+  } else {
+    lv_obj_set_pos(l, HEAD_X, 74);
+  }
+  return l;
+}
+
+static void hdr_apply(const Buddy *m) {
+  uint32_t age = m->last_rx ? (millis() - m->last_rx) : 0xFFFFFFFFUL;
+  const char *w = age < 5000 ? "LIVE" : (age < 60000 ? "STALE" : "OFFLINE");
+  uint32_t c = age < 5000 ? C_OK : (age < 60000 ? C_ACC : 0x4B5563);
+  int op = age < 5000 ? LV_OPA_70 : (age < 60000 ? LV_OPA_60 : LV_OPA_30);
+
+  for (int v = 0; v < UI_V_COUNT; v++) {
+    if (!hdr_pill_lb[v]) continue;
+    lv_label_set_text(hdr_pill_lb[v], w);
+    lv_obj_set_style_text_color(hdr_pill_lb[v], lv_color_hex(c), 0);
+    lv_obj_set_style_border_color(hdr_pill[v], lv_color_hex(c), 0);
+    lv_obj_set_style_border_opa(hdr_pill[v], (lv_opa_t)op, 0);
+  }
+}
+
+// 谁是谁：颜色跟 provider 绑定，跟"离上限多近"无关。图例、走势线、图标块
+// 三处用同一个色，危险程度只体现在进度条上。
+static bool eqi(const char *a, const char *b) {
+  if (!a || !b) return false;
+  while (*a && *b) {
+    char x = *a, y = *b;
+    if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+    if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+    if (x != y) return false;
+    a++; b++;
+  }
+  return *a == *b;
+}
+
+static uint32_t ident_col(const char *name) {
+  if (eqi(name, "CURSOR"))    return 0x60A5FA;
+  if (eqi(name, "WORKBUDDY")) return 0x34D399;
+  if (eqi(name, "DSH"))       return 0xC084FC;
+  return 0x94A3B8;
+}
+
+// ---------------------------------------------------------------------------
+// 详情页 · 点开一条会话
+// ---------------------------------------------------------------------------
+// 列表帧里的 detail 只有 40 字符——够看清"在干什么"，看不到完整命令。用户点一下
+// 才要原文：设备在 /api/state 的回执里说"我要看 sid=xxx"，电脑下一帧回一个 dt。
+// 设备始终是 server，不主动连电脑（配对之外），所以意图只能捎带在回执里。
+static lv_obj_t *pan_detail;
+static lv_obj_t *dt_label, *dt_meta, *dt_body, *dt_foot;
+static uint16_t dt_seen_seq;
+static bool dt_open;
+
+static const Buddy *g_m;            // 点击回调里取 sid 用（LVGL 单线程，够用）
+static char g_want[BUDDY_SID_LEN];
+static bool g_want_on;
+static uint32_t s_serial_at;        // 最近一次收到 USB 串口帧的时刻（0 = 从没收到）
+
+void ui_note_serial(void) { s_serial_at = millis(); }
+
+static void want_detail(const char *sid) {
+  if (!sid || !sid[0]) return;
+  snprintf(g_want, sizeof(g_want), "%s", sid);
+  g_want_on = true;
+}
+
+bool ui_take_want(char *sid, unsigned n) {
+  if (!g_want_on || !sid || n == 0) return false;
+  snprintf(sid, n, "%s", g_want);
+  g_want_on = false;
+  return true;
+}
+
+static void detail_close_cb(lv_event_t *e) {
+  (void)e;
+  dt_open = false;
+  show(pan_detail, false);
+}
+
+// 列表按 agent 分组后，第 i 个行对象装的不一定是第 i 条会话，
+// 点行时要用这张映射回查真正的那一条（apply_list 里填）。
+static int g_slot_sess[BUDDY_MAX_SESSIONS];
+
+static void row_tap_cb(lv_event_t *e) {
+  int slot = (int)(intptr_t)lv_event_get_user_data(e);
+  if (!g_m || slot < 0 || slot >= BUDDY_MAX_SESSIONS) return;
+  int i = g_slot_sess[slot];
+  if (i >= 0 && i < g_m->shown) want_detail(g_m->s[i].sid);
+}
+
+static void single_tap_cb(lv_event_t *e) {
+  (void)e;
+  // 只有一条会话时，点空白处等于点那一行；多条时别乱猜，让用户点具体那行。
+  if (g_m && g_m->shown == 1) want_detail(g_m->s[0].sid);
+}
+
+static lv_obj_t *build_detail() {
+  lv_obj_t *p = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(p, 480, 480);
+  lv_obj_set_pos(p, 0, 0);
+  lv_obj_set_style_bg_color(p, lv_color_hex(0x050505), 0);
+  lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(p, 0, 0);
+  lv_obj_set_style_radius(p, 0, 0);
+  lv_obj_set_style_pad_all(p, 0, 0);
+  lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(p, detail_close_cb, LV_EVENT_CLICKED, NULL);
+
+  mk_label(p, &lv_font_montserrat_14, C_MUTED, "DETAIL", HEAD_X, 26);
+  dt_meta = lv_label_create(p);
+  lv_obj_set_style_text_font(dt_meta, font_mix_14(), 0);
+  lv_obj_set_style_text_color(dt_meta, lv_color_hex(C_MUTED), 0);
+  lv_obj_set_width(dt_meta, 220);
+  lv_obj_set_style_text_align(dt_meta, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_pos(dt_meta, HEAD_R - 220, 26);
+  lv_label_set_text(dt_meta, "");
+
+  lv_obj_t *hr = lv_obj_create(p);
+  lv_obj_set_size(hr, HEAD_W, 1);
+  lv_obj_set_pos(hr, HEAD_X, HEAD_CY);
+  lv_obj_set_style_radius(hr, 0, 0);
+  lv_obj_set_style_border_width(hr, 0, 0);
+  lv_obj_set_style_pad_all(hr, 0, 0);
+  lv_obj_set_style_bg_color(hr, lv_color_hex(0x1A1A1A), 0);
+  lv_obj_set_style_bg_opa(hr, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(hr, LV_OBJ_FLAG_SCROLLABLE);
+
+  dt_label = mk_label(p, font_mix_20(), C_TEXT, "", HEAD_X, 84);
+  lv_obj_set_width(dt_label, HEAD_W);
+  lv_label_set_long_mode(dt_label, LV_LABEL_LONG_DOT);
+
+  // 正文要能换行：一条命令可能长到 60 个字符，详情页存在的理由就是把它看全
+  dt_body = mk_label(p, font_mix_18(), 0xD6D9DE, "", HEAD_X, 126);
+  lv_obj_set_width(dt_body, HEAD_W);
+  lv_label_set_long_mode(dt_body, LV_LABEL_LONG_WRAP);
+
+  dt_foot = mk_label(p, font_mix_14(), C_MUTED, "", HEAD_X, 400);
+  lv_obj_set_width(dt_foot, HEAD_W);
+  lv_label_set_long_mode(dt_foot, LV_LABEL_LONG_DOT);
+
+  lv_obj_t *hint = mk_label(p, font_mix_14(), 0x4B5563,
+                            "tap anywhere to close", HEAD_X, 440);
+  lv_obj_set_width(hint, HEAD_W);
+  lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+
+  show(p, false);
+  return p;
+}
+
+static void detail_apply(const Buddy *m) {
+  if (m->d_seq != dt_seen_seq) {
+    dt_seen_seq = m->d_seq;
+    dt_open = true;
+    lv_label_set_text(dt_label, m->d_label[0] ? m->d_label : "-");
+    lv_label_set_text(dt_body, m->d_text[0] ? m->d_text : "(no detail)");
+  }
+  if (!dt_open) { show(pan_detail, false); return; }
+
+  // 时长和状态跟着列表帧走：详情页不会自己变旧
+  uint32_t el = m->d_elapsed;
+  uint8_t  st = state_from(m->d_status);
+  for (int i = 0; i < m->shown; i++) {
+    if (m->s[i].sid[0] && !strcmp(m->s[i].sid, m->d_sid)) {
+      el = m->s[i].elapsed;
+      st = m->s[i].st;
+      break;
+    }
+  }
+
+  char b[64];
+  snprintf(b, sizeof(b), "%s  %02u:%02u", state_word(st),
+           (unsigned)(el / 60), (unsigned)(el % 60));
+  lv_label_set_text(dt_meta, b);
+
+  char f[96];
+  snprintf(f, sizeof(f), "%s  ·  step %u%s%s", m->d_action, (unsigned)m->d_step,
+           m->d_model[0] ? "  ·  " : "", m->d_model);
+  lv_label_set_text(dt_foot, f);
+
+  show(pan_detail, true);
+}
+
+// ---------------------------------------------------------------------------
+// 离线时钟页 · 电脑不在的时候
+// ---------------------------------------------------------------------------
+// 电脑超过 2 分钟没推帧，整屏换成时间 + 日期 + 天气。理由：那时候列表和配额都是死的，
+// 停在最后一帧只会让人以为设备卡了，还顺带把静止画面烧在屏上（AMOLED）。
+// 时间和天气都由设备自己取：电脑关机了没人能替它问（net.cpp 的 wx_tick）。
+static lv_obj_t *pan_clock;
+static lv_obj_t *ck_time, *ck_date, *ck_wx, *ck_meta, *ck_hint;
+static uint32_t ck_snooze_to;          // 点一下之后这段时间内不再弹出来
+static uint32_t ck_last_s;
+static bool     ck_open;
+
+static void clock_tap_cb(lv_event_t *e) {
+  (void)e;
+  ck_snooze_to = millis() + BUDDY_SNOOZE_MS;
+  ck_open = false;
+  show(pan_clock, false);
+}
+
+// WMO weather_code -> 屏上的几个词（字体只有西文，就别想着画图标了）
+static const char *wmo_word(int c) {
+  if (c < 0)                    return "weather n/a";
+  if (c == 0)                   return "CLEAR";
+  if (c <= 2)                   return "PARTLY CLOUDY";
+  if (c == 3)                   return "OVERCAST";
+  if (c == 45 || c == 48)       return "FOG";
+  if (c <= 57)                  return "DRIZZLE";
+  if (c <= 67)                  return "RAIN";
+  if (c <= 77)                  return "SNOW";
+  if (c <= 82)                  return "SHOWERS";
+  if (c <= 86)                  return "SNOW SHOWERS";
+  return "THUNDER";
+}
+
+static lv_obj_t *build_clock() {
+  lv_obj_t *p = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(p, 480, 480);
+  lv_obj_set_pos(p, 0, 0);
+  lv_obj_set_style_bg_color(p, lv_color_hex(C_BG), 0);
+  lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(p, 0, 0);
+  lv_obj_set_style_radius(p, 0, 0);
+  lv_obj_set_style_pad_all(p, 0, 0);
+  lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(p, clock_tap_cb, LV_EVENT_CLICKED, NULL);
+
+  mk_label(p, &lv_font_montserrat_20, C_TEXT, "AgentDeck", HEAD_X, 26);
+
+  // 右上角：不是 LIVE，是"没人连着我"
+  lv_obj_t *pill = lv_obj_create(p);
+  lv_obj_set_size(pill, 66, 22);
+  lv_obj_set_pos(pill, HEAD_R - 66, 25);
+  lv_obj_set_style_bg_opa(pill, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_radius(pill, 11, 0);
+  lv_obj_set_style_border_width(pill, 1, 0);
+  lv_obj_set_style_border_color(pill, lv_color_hex(C_ACC), 0);
+  lv_obj_set_style_border_opa(pill, LV_OPA_60, 0);
+  lv_obj_set_style_pad_all(pill, 0, 0);
+  lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *pl = mk_label(pill, &lv_font_montserrat_12, C_ACC, "NO PC", 0, 7);
+  lv_obj_set_width(pl, 66);
+  lv_obj_set_style_text_align(pl, LV_TEXT_ALIGN_CENTER, 0);
+
+  lv_obj_t *hr = lv_obj_create(p);
+  lv_obj_set_size(hr, HEAD_W, 1);
+  lv_obj_set_pos(hr, HEAD_X, HEAD_CY);
+  lv_obj_set_style_radius(hr, 0, 0);
+  lv_obj_set_style_border_width(hr, 0, 0);
+  lv_obj_set_style_pad_all(hr, 0, 0);
+  lv_obj_set_style_bg_color(hr, lv_color_hex(0x1A1A1A), 0);
+  lv_obj_set_style_bg_opa(hr, LV_OPA_COVER, 0);
+
+  ck_time = mk_label(p, &lv_font_montserrat_48, C_TEXT, "--:--", 0, 96);
+  lv_obj_set_width(ck_time, 480);
+  lv_obj_set_style_text_align(ck_time, LV_TEXT_ALIGN_CENTER, 0);
+
+  ck_date = mk_label(p, &lv_font_montserrat_16, C_DIM, "", 0, 170);
+  lv_obj_set_width(ck_date, 480);
+  lv_obj_set_style_text_align(ck_date, LV_TEXT_ALIGN_CENTER, 0);
+
+  // 天气：20 号混排字体（它带 · 和 °，纯 Montserrat 没有这些字形）
+  ck_wx = mk_label(p, font_mix_20(), C_TEXT, "", 0, 232);
+  lv_obj_set_width(ck_wx, 480);
+  lv_obj_set_style_text_align(ck_wx, LV_TEXT_ALIGN_CENTER, 0);
+
+  ck_meta = mk_label(p, font_mix_12(), C_MUTED, "", HEAD_X, 274);
+  lv_obj_set_width(ck_meta, HEAD_W);
+  lv_obj_set_style_text_align(ck_meta, LV_TEXT_ALIGN_CENTER, 0);
+
+  ck_hint = mk_label(p, font_mix_12(), 0x4B5563, "", HEAD_X, 440);
+  lv_obj_set_width(ck_hint, HEAD_W);
+  lv_obj_set_style_text_align(ck_hint, LV_TEXT_ALIGN_CENTER, 0);
+
+  show(p, false);
+  return p;
+}
+
+static bool pomo_busy(uint32_t now);   // 番茄钟在跑（或刚结束）：时钟页别来抢屏
+static bool water_open(void);          // 喝水提醒正整屏盖着：时钟页别再叠一层
+
+static bool clock_wanted(const Buddy *m) {
+  if (!net_info()->paired) return false;
+  uint32_t now = millis();
+  uint32_t silent = m->last_rx ? now - m->last_rx : now;   // 从没收到帧 = 开机起算
+  if (silent < BUDDY_CLOCK_MS) return false;
+  if ((int32_t)(ck_snooze_to - now) > 0) return false;
+  if (water_open()) return false;
+  // 番茄钟跑着 = 人就坐在桌前，不能用整屏时钟把他刚点的那页盖掉；
+  // 刚结束的 60 秒同理（那一页正在喊他）
+  if (pomo_busy(now)) return false;
+  return true;
+}
+
+static void clock_fill(const Buddy *m) {
+  const WxInfo *w = net_wx();
+  uint32_t now = millis();
+  if (now / 1000 == ck_last_s) return;        // 一秒刷一次足够
+  ck_last_s = now / 1000;
+
+  static const char *WD[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+  static const char *MO[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                             "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+
+  char b[64];
+  struct tm t;
+  if (w->time_ok && getLocalTime(&t, 0)) {
+    snprintf(b, sizeof(b), "%02d:%02d", t.tm_hour, t.tm_min);
+    lv_label_set_text(ck_time, b);
+    if (t.tm_wday >= 0 && t.tm_wday < 7 && t.tm_mon >= 0 && t.tm_mon < 12) {
+      snprintf(b, sizeof(b), "%s %d %s", WD[t.tm_wday], t.tm_mday, MO[t.tm_mon]);
+    } else {
+      snprintf(b, sizeof(b), "%d / %d", t.tm_mon + 1, t.tm_mday);
+    }
+    lv_label_set_text(ck_date, b);
+  } else {
+    lv_label_set_text(ck_time, "--:--");
+    lv_label_set_text(ck_date, "waiting for network time");
+  }
+
+  if (w->ok) {
+    snprintf(b, sizeof(b), "%d\u00b0C  %s", (int)lroundf(w->temp), wmo_word(w->code));
+    lv_label_set_text(ck_wx, b);
+    char age[24];
+    if (w->age_s < 120) snprintf(age, sizeof(age), "just now");
+    else if (w->age_s < 3600) snprintf(age, sizeof(age), "%um ago", (unsigned)(w->age_s / 60));
+    else snprintf(age, sizeof(age), "%uh ago", (unsigned)(w->age_s / 3600));
+    snprintf(b, sizeof(b), "%s  \u00b7  weather %s", w->city[0] ? w->city : "\u2014", age);
+    lv_label_set_text(ck_meta, b);
+  } else {
+    lv_label_set_text(ck_wx, net_info()->sta ? "looking for weather\u2026" : "no wifi");
+    snprintf(b, sizeof(b), "%s", net_info()->sta ? "open-meteo" : "\u2014");
+    lv_label_set_text(ck_meta, b);
+  }
+
+  uint32_t silent = m->last_rx ? now - m->last_rx : now;
+  char ago[24];
+  if (silent < 3600000UL) snprintf(ago, sizeof(ago), "%um", (unsigned)(silent / 60000));
+  else snprintf(ago, sizeof(ago), "%uh", (unsigned)(silent / 3600000));
+  snprintf(b, sizeof(b), "no pc for %s  \u00b7  tap to see the last screen", ago);
+  lv_label_set_text(ck_hint, b);
+}
+
+static void clock_tick(const Buddy *m) {
+  if (!pan_clock) return;
+  bool want = clock_wanted(m) && !dt_open;
+  if (want) clock_fill(m);
+  if (want != ck_open) {
+    ck_open = want;
+    show(pan_clock, want);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 页 0 · WATER（最左边那一页）
+// ---------------------------------------------------------------------------
+// 和番茄钟一样是设备自己的计时器——电脑在不在都该提醒。杯数落在 NVS（命名空间
+// water）里，换天清零；到点就把页面滑过来，没人理就十分钟后再来，不追着人喊。
+//
+// 以前它是盖在 lv_layer_top() 上的整屏弹窗：不管你在看什么都会被糊一脸，而且
+// "今天喝了几杯"只有弹窗那 40 秒看得到。改成普通一页之后，翻过去就能记一杯、
+// 也能看到今天累计，提醒则用"滑到这一页"来表达（和番茄钟结束时同一个动作）。
+#define WATER_COL         0x38BDF8
+#define WATER_MIN_DEFAULT 45
+#define WATER_SHOW_MS     40000UL    // 停在这一页 40 秒，没人点就退
+#define WATER_RETRY_MS    600000UL   // 退了之后十分钟再来
+#define WATER_QUIET_FROM  23         // 23:00-08:00 不提醒（屏幕会亮，等于半夜喊人）
+#define WATER_QUIET_TO    8
+
+static lv_obj_t *wt_cups_lb, *wt_state_lb, *wt_set_lb, *wt_hint_lb, *wt_row_lb;
+static bool     wt_open;
+static uint8_t  wt_every = WATER_MIN_DEFAULT;   // 分钟；0 = 关
+static uint32_t wt_due;                          // 下次该提醒的时刻；0 = 还没排
+static uint32_t wt_hide_at;                      // 这一屏什么时候自己退
+static uint16_t wt_cups;
+static uint16_t wt_day = 0xFFFF;                 // tm_yday；0xFFFF = 还没对上时间
+static int16_t  wt_state_key = -999;             // 状态行上一帧的文字档位（省重复排版）
+static uint16_t wt_cups_shown = 0xFFFF;          // 杯数上一帧的值（同上）
+static uint8_t  wt_every_shown = 0xFF;
+static uint8_t  wt_hint_shown = 0xFF;
+
+static bool water_open(void) { return wt_open; }
+
+static bool clock_shown(void) {
+  return pan_clock && !lv_obj_has_flag(pan_clock, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void water_save() {
+  Preferences p;
+  if (!p.begin("water", false)) return;
+  p.putUShort("cups", wt_cups);
+  p.putUShort("day", wt_day);
+  p.putUChar("every", wt_every);
+  p.end();
+}
+
+static void water_load() {
+  Preferences p;
+  if (!p.begin("water", true)) return;
+  wt_cups = p.getUShort("cups", 0);
+  wt_day  = p.getUShort("day", 0xFFFF);
+  uint8_t e = p.getUChar("every", 0xFF);
+  if (e == 0 || e == 30 || e == 45 || e == 60) wt_every = e;
+  p.end();
+}
+
+// 时间还没同步（刚开机、没网）时不做换天和静音判断：宁可照分钟数提醒
+static bool water_time(int *hour, uint16_t *yday) {
+  const WxInfo *w = net_wx();
+  if (!w || !w->time_ok) return false;
+  time_t t = time(nullptr);
+  if (t < 1700000000) return false;
+  struct tm ti;
+  localtime_r(&t, &ti);
+  if (hour) *hour = ti.tm_hour;
+  if (yday) *yday = (uint16_t)ti.tm_yday;
+  return true;
+}
+
+static void water_day_check() {
+  uint16_t d = 0;
+  if (!water_time(nullptr, &d)) return;
+  if (wt_day == 0xFFFF) { wt_day = d; water_save(); return; }
+  if (d != wt_day) {
+    wt_day = d;
+    wt_cups = 0;
+    water_save();
+    wt_cups_shown = 0xFFFF;   // 逼下一帧重画杯数
+  }
+}
+
+static void water_paint() {
+  char b[48];
+  // 三个缓存：这函数每 200ms 跑一次（倒计时要走字），但真正变的只有分钟数，
+  // 其余字段只在值变了才 set_text（每次 set_text 都会重建文本 + 标脏）
+
+  if (wt_cups_lb && wt_cups_shown != wt_cups) {
+    wt_cups_shown = wt_cups;
+    snprintf(b, sizeof(b), "%u", (unsigned)wt_cups);
+    lv_label_set_text(wt_cups_lb, b);
+  }
+  if (wt_every_shown != wt_every) {
+    wt_every_shown = wt_every;
+    // 两处要跟着走：页头右上（大写）和设置页那一行（句子大小写）
+    if (wt_set_lb) {
+      if (wt_every) { snprintf(b, sizeof(b), "EVERY %u MIN", (unsigned)wt_every); lv_label_set_text(wt_set_lb, b); }
+      else          lv_label_set_text(wt_set_lb, "OFF");
+    }
+    if (wt_row_lb) {
+      if (wt_every) { snprintf(b, sizeof(b), "every %u min", (unsigned)wt_every); lv_label_set_text(wt_row_lb, b); }
+      else          lv_label_set_text(wt_row_lb, "off");
+    }
+  }
+  // 状态行文字每 200ms 会重算一次，但只有"到点/还剩几分钟/关掉了"这几种档位变化，
+  // 用一个 key 挡住重复的字符串重建（lv_label_set_text 会重排 + 重分配文本）
+  int16_t key;
+  if (wt_open)                    key = -1;
+  else if (wt_every == 0)         key = -2;
+  else if (wt_due == 0)           key = -3;
+  else {
+    int32_t left = (int32_t)(wt_due - millis());
+    key = left <= 0 ? 0 : (int16_t)((left + 59999) / 60000);
+  }
+
+  if (wt_state_lb && key != wt_state_key) {
+    wt_state_key = key;
+    if (key == -1)      lv_label_set_text(wt_state_lb, "TIME TO DRINK");
+    else if (key == -2) lv_label_set_text(wt_state_lb, "reminders are off");
+    else if (key == -3) lv_label_set_text(wt_state_lb, "start counting");
+    else if (key == 0)  lv_label_set_text(wt_state_lb, "due now");
+    else {
+      snprintf(b, sizeof(b), "next reminder in %dm", (int)key);
+      lv_label_set_text(wt_state_lb, b);
+    }
+    lv_obj_set_style_text_color(wt_state_lb,
+                                lv_color_hex(wt_open ? WATER_COL : C_MUTED), 0);
+  }
+  if (wt_hint_lb) {
+    uint8_t hk = wt_open ? 2 : (wt_every ? 1 : 0);
+    if (hk != wt_hint_shown) {
+      wt_hint_shown = hk;
+      lv_label_set_text(wt_hint_lb, hk == 2 ? "tap to log a cup"
+                                            : (hk ? "tap anywhere to log a cup"
+                                                  : "give yourself a nudge: 45 min"));
+    }
+  }
+}
+
+static void water_show() {
+  wt_open = true;
+  wt_hide_at = millis() + WATER_SHOW_MS;
+  // 时钟页是 top layer 的整屏覆盖：不先撤掉，滑到 WATER 也还是看到时钟
+  if (pan_clock) show(pan_clock, false);
+  water_paint();
+  ui_go(UI_V_WATER);
+}
+
+static void water_ack_cb(lv_event_t *e) {
+  (void)e;
+  if (wt_cups < 999) wt_cups++;
+  water_save();
+  wt_state_key = -999;                 // 强迫下一帧重排状态行
+  wt_open = false;
+  wt_due = millis() + (uint32_t)wt_every * 60000UL;
+  water_paint();
+}
+
+static void water_cycle_cb(lv_event_t *e) {
+  (void)e;
+  static const uint8_t seq[4] = {30, 45, 60, 0};
+  int cur = 0;
+  for (int i = 0; i < 4; i++) if (seq[i] == wt_every) cur = i;
+  wt_every = seq[(cur + 1) & 3];
+  wt_due = 0;                     // 改了节奏就从新的一轮重新算
+  wt_state_key = -999;
+  water_save();
+  water_paint();
+}
+
+static void water_tick() {
+  uint32_t now = millis();
+
+  if (wt_open) {
+    if ((int32_t)(wt_hide_at - now) < 0) {
+      wt_open = false;                     // 没人理：不留在这一页，十分钟后再来
+      wt_due = now + WATER_RETRY_MS;
+      wt_state_key = -999;
+      water_paint();
+    }
+    return;
+  }
+
+  water_day_check();
+  water_paint();                        // 倒计时数字要跟着走（内部有缓存，不真重排）
+
+  if (!net_info()->paired) return;      // 配对页不该被提醒盖住
+  if (wt_every == 0) return;
+  if (clock_shown()) return;            // 电脑都不在了，人大概也不在
+
+  int hour = 0;
+  if (water_time(&hour, nullptr) &&
+      (hour >= WATER_QUIET_FROM || hour < WATER_QUIET_TO)) return;
+
+  if (wt_due == 0) { wt_due = now + (uint32_t)wt_every * 60000UL; return; }
+  if ((int32_t)(now - wt_due) < 0) return;
+  water_show();
+}
+
+static lv_obj_t *mk_wline(lv_obj_t *parent, lv_point_t *pts, uint16_t n,
+                          int w, int h, int x, int y, uint32_t col) {
+  lv_obj_t *l = lv_line_create(parent);
+  lv_obj_set_size(l, w, h);
+  lv_obj_set_pos(l, x, y);
+  lv_obj_set_style_line_width(l, 2, 0);
+  lv_obj_set_style_line_rounded(l, true, 0);
+  lv_obj_set_style_line_color(l, lv_color_hex(col), 0);
+  lv_line_set_points(l, pts, n);
+  lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(l, LV_OBJ_FLAG_SCROLLABLE);
+  return l;
+}
+
+static lv_obj_t *build_water(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+  mk_head(p, UI_V_WATER);
+  mk_section(p, "WATER", false);
+
+  wt_set_lb = mk_label(p, font_mix_12(), 0x3F444B, "", HEAD_R - 220, 74);
+  lv_obj_set_width(wt_set_lb, 220);
+  lv_obj_set_style_text_align(wt_set_lb, LV_TEXT_ALIGN_RIGHT, 0);
+
+  // 点整页 = 记一杯。tileview 里的 CLICKED 只在没被当成滑页时发，符合预期
+  lv_obj_add_event_cb(p, water_ack_cb, LV_EVENT_CLICKED, NULL);
+
+  // 一杯水：细线画的玻璃杯，里面两道水面（点坐标是相对 line 对象左上角的）
+  static lv_point_t g_out[5] = {{0, 0}, {72, 0}, {62, 92}, {10, 92}, {0, 0}};
+  static lv_point_t g_w1[2]  = {{0, 0}, {58, 0}};
+  static lv_point_t g_w2[2]  = {{0, 0}, {54, 0}};
+  mk_wline(p, g_out, 5, 74, 94, 203, 96, WATER_COL);
+  mk_wline(p, g_w1, 2, 58, 2, 210, 148, WATER_COL);
+  mk_wline(p, g_w2, 2, 54, 2, 212, 166, WATER_COL);
+
+  wt_cups_lb = mk_label(p, &lv_font_montserrat_48, C_TEXT, "0", 0, 190);
+  lv_obj_set_width(wt_cups_lb, 480);
+  lv_obj_set_style_text_align(wt_cups_lb, LV_TEXT_ALIGN_CENTER, 0);
+
+  lv_obj_t *cap = mk_label(p, &lv_font_montserrat_12, C_MUTED, "CUPS TODAY", 0, 248);
+  lv_obj_set_width(cap, 480);
+  lv_obj_set_style_text_align(cap, LV_TEXT_ALIGN_CENTER, 0);
+
+  wt_state_lb = mk_label(p, font_mix_20(), C_MUTED, "", 0, 292);
+  lv_obj_set_width(wt_state_lb, 480);
+  lv_obj_set_style_text_align(wt_state_lb, LV_TEXT_ALIGN_CENTER, 0);
+
+  wt_hint_lb = mk_label(p, font_mix_12(), C_MUTED, "", 0, 344);
+  lv_obj_set_width(wt_hint_lb, 480);
+  lv_obj_set_style_text_align(wt_hint_lb, LV_TEXT_ALIGN_CENTER, 0);
+
+  mk_dots(p, UI_V_WATER);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// 页 0 · POMODORO（最左边那一页）
+// ---------------------------------------------------------------------------
+// 计时器跑在设备上，不跟电脑要状态、也不进 wire 协议：番茄钟的意义就是"电脑可以不在"。
+// 专注 25 分钟、休息 5 分钟；结束那一刻它自己滑回这一页，就是没有喇叭的提醒。
+#define POMO_FOCUS_S 1500
+#define POMO_BREAK_S 300
+
+enum { POMO_READY = 0, POMO_FOCUS, POMO_BREAK };
+
+static lv_obj_t *pomo_arc, *pomo_time, *pomo_phase, *pomo_hint, *pomo_cycle;
+static uint8_t  pomo_st;
+static bool     pomo_run;
+static bool     pomo_fresh;        // 上一轮刚结束：提示文字要换一种说法
+static uint32_t pomo_end;          // 运行中：结束的时刻
+static uint32_t pomo_left;         // 剩余秒数（暂停时是权威值）
+static uint16_t pomo_done;         // 已完成的专注轮数
+static uint32_t pomo_shown = 0xFFFFFFFF;
+static uint32_t pomo_reset_at;     // 上次长按重置的时刻（挡掉紧随其后的 CLICKED）
+static uint32_t pomo_pr_at;        // 本次按下的时刻（自己算长按，见 pomo_pressing_cb）
+static lv_point_t pomo_pr_pt;      // 按下的位置：手指走远了就不算按住
+static bool     pomo_pr_ok;        // 拿到了按下坐标
+static bool     pomo_held;         // 这一次已经按够时长、重置过了
+
+// 长按重置不能用 LVGL 的 LV_EVENT_LONG_PRESSED：五页是 tileview 的五个 tile，
+// 手指按着不动也会有一两像素的抖动，抖过 scroll_limit(10px) 之后 LVGL 就把这次
+// 按下当成"开始滑页"，而 LONG_PRESSED 只在 scroll_obj == NULL 时才发（lv_indev.c
+// 里那句 `if(proc->types.pointer.scroll_obj == NULL && proc->long_pr_sent == 0)`），
+// 于是按住不放永远等不到这个事件——这就是"长按停不下来"的原因。
+// 所以自己算：PRESSING 每次读都发（在滚动处理之前），按够 700ms 且没走出 18px 就当长按。
+#define POMO_HOLD_MS   700
+#define POMO_HOLD_SLOP 18
+static uint32_t pomo_hold_to;      // 结束后这段时间别让时钟页盖上来
+
+static uint32_t pomo_total() { return pomo_st == POMO_BREAK ? POMO_BREAK_S : POMO_FOCUS_S; }
+
+static bool pomo_busy(uint32_t now) {
+  if (pomo_run) return true;
+  return (int32_t)(pomo_hold_to - now) > 0;
+}
+
+static void pomo_paint(bool force) {
+  if (!pomo_arc) return;
+
+  if (pomo_left != pomo_shown || force) {
+    pomo_shown = pomo_left;
+    char b[16];
+    snprintf(b, sizeof(b), "%02u:%02u", (unsigned)(pomo_left / 60), (unsigned)(pomo_left % 60));
+    lv_label_set_text(pomo_time, b);
+  }
+
+  // 环表示"还剩多少"：从 12 点顺时针，越跑越短
+  uint32_t total = pomo_total();
+  int deg = (pomo_st == POMO_READY || total == 0) ? 0
+                                                  : (int)((uint64_t)pomo_left * 360 / total);
+  if (deg < 0) deg = 0;
+  if (deg > 360) deg = 360;
+
+  uint32_t col;
+  if (pomo_st == POMO_READY)      col = 0x2E2E2E;   // 空环 = 还没开始
+  else if (pomo_st == POMO_BREAK) col = C_OK;
+  else                            col = pomo_run ? C_ACC : 0x8A6A1F;
+
+  // 每 tick 都重设样式会让 296×296 的环一直重绘（一秒 5 次），只有真变化才动它
+  static int last_deg = -1;
+  static uint32_t last_col = 0xFFFFFFFF;
+  if (force || deg != last_deg) { lv_arc_set_angles(pomo_arc, 0, deg); last_deg = deg; }
+  if (force || col != last_col) {
+    lv_obj_set_style_arc_color(pomo_arc, lv_color_hex(col), LV_PART_INDICATOR);
+    last_col = col;
+  }
+
+  const char *ph;
+  if (pomo_st == POMO_BREAK) ph = pomo_run ? "BREAK" : (pomo_fresh ? "BREAK" : "PAUSED");
+  else                       ph = pomo_st == POMO_READY ? "FOCUS" : (pomo_run ? "FOCUS" : "PAUSED");
+
+  const char *hint;
+  if (pomo_run)            hint = "tap to pause";
+  else if (pomo_st == POMO_READY) hint = "tap to start  ·  hold to reset";
+  else if (pomo_fresh)     hint = pomo_st == POMO_BREAK ? "focus done  ·  start the break"
+                                                        : "break done  ·  start the next one";
+  else                     hint = "tap to resume  ·  hold to reset";
+
+  // 这两行只在状态变化时改：文字没变还去 set 会让 LVGL 每次重排一遍
+  static uint8_t last_key = 0xFF;
+  uint8_t key = (uint8_t)(pomo_st * 4 + (pomo_run ? 2 : 0) + (pomo_fresh ? 1 : 0));
+  if (force || key != last_key) {
+    last_key = key;
+    lv_label_set_text(pomo_phase, ph);
+    lv_obj_set_style_text_color(pomo_phase, lv_color_hex(pomo_st == POMO_BREAK ? C_OK : C_DIM), 0);
+    lv_label_set_text(pomo_hint, hint);
+
+    char c[20];
+    snprintf(c, sizeof(c), "CYCLE %u", (unsigned)pomo_done);
+    lv_label_set_text(pomo_cycle, c);
+  }
+}
+
+static void pomo_tap_cb(lv_event_t *e) {
+  (void)e;
+  // LVGL 在长按之后松手仍会补一个 CLICKED：刚重置完就开跑会很莫名，这里挡掉
+  if (millis() - pomo_reset_at < 500) return;
+  if (pomo_run) {
+    uint32_t now = millis();
+    pomo_left = (int32_t)(pomo_end - now) > 0 ? (pomo_end - now + 999) / 1000 : 0;
+    pomo_run = false;
+    pomo_fresh = false;
+  } else {
+    if (pomo_st == POMO_READY) { pomo_st = POMO_FOCUS; pomo_left = POMO_FOCUS_S; }
+    if (pomo_left == 0) pomo_left = pomo_total();
+    pomo_end = millis() + pomo_left * 1000UL;
+    pomo_run = true;
+    pomo_fresh = false;
+  }
+  pomo_paint(true);
+}
+
+static void pomo_reset_do() {
+  pomo_reset_at = millis();
+  pomo_run = false;
+  pomo_fresh = false;
+  pomo_st = POMO_READY;
+  pomo_left = POMO_FOCUS_S;
+  pomo_paint(true);
+}
+
+static void pomo_press_cb(lv_event_t *e) {
+  (void)e;
+  pomo_pr_at = millis();
+  pomo_held = false;
+  lv_indev_t *ind = lv_indev_get_act();
+  pomo_pr_ok = ind != NULL;
+  if (ind) lv_indev_get_point(ind, &pomo_pr_pt);
+}
+
+static void pomo_pressing_cb(lv_event_t *e) {
+  (void)e;
+  if (pomo_held) return;
+  if (millis() - pomo_pr_at < POMO_HOLD_MS) return;
+  if (pomo_pr_ok) {
+    // 手指挪出去了就是在滑页，别把滑页当长按（滑页时也停计时会很莫名）
+    lv_indev_t *ind = lv_indev_get_act();
+    lv_point_t pt;
+    if (ind) {
+      lv_indev_get_point(ind, &pt);
+      int dx = (int)pt.x - (int)pomo_pr_pt.x;
+      int dy = (int)pt.y - (int)pomo_pr_pt.y;
+      if (dx < 0) dx = -dx;
+      if (dy < 0) dy = -dy;
+      if (dx > POMO_HOLD_SLOP || dy > POMO_HOLD_SLOP) return;
+    }
+  }
+  pomo_held = true;
+  pomo_reset_do();
+}
+
+static void pomo_tick() {
+  if (!pomo_run) return;
+  uint32_t now = millis();
+  int32_t left_ms = (int32_t)(pomo_end - now);
+  if (left_ms > 0) {
+    pomo_left = (uint32_t)(left_ms + 999) / 1000;
+    pomo_paint(false);
+    return;
+  }
+
+  // 这一轮到点了：切到下一段，但**不自动开跑**——人可能不在，自动开始的休息没意义
+  pomo_run = false;
+  pomo_fresh = true;
+  pomo_hold_to = now + BUDDY_SNOOZE_MS;
+  if (pomo_st == POMO_FOCUS) {
+    pomo_done++;
+    pomo_st = POMO_BREAK;
+    pomo_left = POMO_BREAK_S;
+  } else {
+    pomo_st = POMO_FOCUS;
+    pomo_left = POMO_FOCUS_S;
+  }
+  pomo_paint(true);
+  if (net_info()->paired) ui_go(UI_V_POMO);   // 没喇叭，人得看见
+}
+
+static lv_obj_t *build_pomo(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+  mk_head(p, UI_V_POMO);
+  mk_section(p, "POMODORO", false);
+
+  pomo_cycle = lv_label_create(p);
+  lv_obj_set_style_text_font(pomo_cycle, font_mix_14(), 0);
+  lv_obj_set_style_text_color(pomo_cycle, lv_color_hex(0x3F444B), 0);
+  lv_obj_set_width(pomo_cycle, 220);
+  lv_obj_set_style_text_align(pomo_cycle, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_pos(pomo_cycle, HEAD_R - 220, 73);
+  lv_label_set_text(pomo_cycle, "CYCLE 0");
+
+  pomo_arc = lv_arc_create(p);
+  lv_obj_set_size(pomo_arc, 296, 296);
+  lv_obj_align(pomo_arc, LV_ALIGN_TOP_MID, 0, 92);
+  lv_arc_set_rotation(pomo_arc, 0);
+  lv_arc_set_bg_angles(pomo_arc, 0, 360);
+  lv_arc_set_angles(pomo_arc, 0, 0);
+  lv_obj_remove_style(pomo_arc, NULL, LV_PART_KNOB);
+  lv_obj_clear_flag(pomo_arc, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(pomo_arc, 14, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(pomo_arc, 14, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(pomo_arc, true, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(pomo_arc, lv_color_hex(C_TRACK), LV_PART_MAIN);
+
+  pomo_time = lv_label_create(pomo_arc);
+  lv_obj_set_style_text_font(pomo_time, &lv_font_montserrat_48, 0);
+  lv_obj_set_style_text_color(pomo_time, lv_color_hex(C_TEXT), 0);
+  lv_label_set_text(pomo_time, "25:00");
+  lv_obj_align(pomo_time, LV_ALIGN_CENTER, 0, -14);
+
+  pomo_phase = lv_label_create(pomo_arc);
+  lv_obj_set_style_text_font(pomo_phase, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_color(pomo_phase, lv_color_hex(C_DIM), 0);
+  lv_label_set_text(pomo_phase, "FOCUS");
+  lv_obj_align(pomo_phase, LV_ALIGN_CENTER, 0, 40);
+
+  pomo_hint = mk_label(p, font_mix_12(), C_MUTED, "", HEAD_X, 404);
+  lv_obj_set_width(pomo_hint, HEAD_W);
+  lv_obj_set_style_text_align(pomo_hint, LV_TEXT_ALIGN_CENTER, 0);
+
+  mk_dots(p, UI_V_POMO);
+
+  // 整页都是按钮：圆环里没什么可点的，就让这块空白自己当按钮。
+  // 长按用 PRESSED/PRESSING 自己算（理由见 POMO_HOLD_MS 上的注释）——
+  // LVGL 的 LONG_PRESSED 在这个 tileview 里根本发不出来。
+  lv_obj_add_event_cb(p, pomo_press_cb, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(p, pomo_pressing_cb, LV_EVENT_PRESSING, NULL);
+  lv_obj_add_event_cb(p, pomo_tap_cb, LV_EVENT_CLICKED, NULL);
+
+  pomo_st = POMO_READY;
+  pomo_left = POMO_FOCUS_S;
+  pomo_paint(true);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// 页 0 · QUOTA（默认落地页）
+// ---------------------------------------------------------------------------
+// 版面参考 AgentMeter：一家一张卡、没有边框，左边身份图标，右上大号百分比，
+// 底下一条粗进度条。所有坐标与 virtual_screen.html 的 drawQuota 一一对应，
+// 网页预览和真机像素级同构，改一边就要改另一边。
+//
+// 以前这里顶上还有一条"LAST 10 MIN"走势线：配额 60 秒才采一次，十分钟就
+// 2 个点，画出来是一根横在空白里的直线，既不说明趋势也不好看，整页最显眼的
+// 却是那条线。删掉，把高度还给卡片，每张卡的信息密度上来了。
+#define Q_ROWS   3
+#define Q_ROW_Y  108        // 第一张卡顶端
+#define Q_ROW_H  106        // 卡高 98 + 间距 8
+#define Q_CARD_H 98
+#define Q_CHIP   40
+#define Q_BAR_Y  74         // 进度条在卡内的 y
+
+static lv_obj_t *q_empty;
+static lv_obj_t *q_repair;
+static lv_obj_t *q_card[Q_ROWS];
+static lv_obj_t *q_chip[Q_ROWS], *q_chip_lb[Q_ROWS];
+static lv_obj_t *q_name[Q_ROWS], *q_pct[Q_ROWS], *q_sub[Q_ROWS], *q_cur[Q_ROWS];
+static lv_obj_t *q_bar[Q_ROWS];
+
+static uint32_t quota_col(int pct) {
+  if (pct < 0)  return C_MUTED;
+  if (pct < 60) return C_OK;
+  if (pct < 85) return C_ACC;
+  return 0xEF4444;
+}
+
+// ---- 身份图标 -------------------------------------------------------------
+// AgentMeter 那套图标是 SF Symbols 字体画的（hexagon+circle / asterisk /
+// sparkle / cube.transparent），字库搬不过来，这里用 lv_line 复刻同样的三个
+// 图元：立方体线框、六芒星、四角星。坐标都在 40×40 的 chip 内、圆心 (20,20)，
+// 半径 9..11，正好是 AgentMeter 那 0.48/0.50/0.52 × 40 的比例。
+// 网页端 qMark() 用同样的坐标画，两边必须一字不差。
+enum { MK_CUBE, MK_STAR, MK_SPARK, MK_COUNT };
+
+static const lv_point_t P_HEX[]     = { {29,15},{20,10},{11,15},{11,25},{20,30},{29,25},{29,15} };
+static const lv_point_t P_HEX_A[]   = { {20,10},{20,20},{11,25} };
+static const lv_point_t P_HEX_B[]   = { {20,20},{29,25} };
+static const lv_point_t P_STAR_A[]  = { {10,20},{30,20} };
+static const lv_point_t P_STAR_B[]  = { {25,11},{15,29} };
+static const lv_point_t P_STAR_C[]  = { {15,11},{25,29} };
+static const lv_point_t P_SPARK[]   = { {20,9},{22,18},{31,20},{22,22},{20,31},
+                                         {18,22},{9,20},{18,18},{20,9} };
+
+static lv_obj_t *q_mark[Q_ROWS][MK_COUNT][3];   // 每种图标最多 3 段折线
+
+static lv_obj_t *mk_mark(lv_obj_t *parent, const lv_point_t *pts, uint16_t n) {
+  lv_obj_t *l = lv_line_create(parent);
+  lv_obj_set_size(l, Q_CHIP, Q_CHIP);
+  lv_obj_set_pos(l, 0, 0);
+  lv_obj_set_style_line_width(l, 2, 0);
+  lv_obj_set_style_line_rounded(l, true, 0);
+  lv_obj_set_style_line_color(l, lv_color_hex(C_TEXT), 0);
+  lv_line_set_points(l, pts, n);
+  lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(l, LV_OBJ_FLAG_SCROLLABLE);
+  show(l, false);
+  return l;
+}
+
+static int mark_of(const char *name) {
+  if (eqi(name, "CURSOR"))    return MK_CUBE;
+  if (eqi(name, "WORKBUDDY")) return MK_STAR;
+  if (eqi(name, "DSH"))       return MK_SPARK;
+  return -1;               // 不认识的 provider 退回名字首字母
+}
+
+static lv_obj_t *build_quota(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+
+  mk_head(p, UI_V_QUOTA);
+  mk_section(p, "QUOTA", false);
+  // 光写 "50%" 会被读成"还剩一半"，其实是已经用掉五成。右边加一句说明，
+  // 百分比和进度条就都按"用掉多少"来理解了。
+  mk_section(p, "USED", true);
+
+  q_empty = mk_label(p, font_mix_18(), C_MUTED,
+                     "waiting for the bridge...", HEAD_X, 262);
+  lv_obj_set_width(q_empty, HEAD_W);
+  lv_obj_set_style_text_align(q_empty, LV_TEXT_ALIGN_CENTER, 0);
+  show(q_empty, false);
+
+  // 配额页空态的第二行：告诉用户"能自己救回来"。配对成功但令牌被拒时，
+  // 屏幕上就只剩"一直等帧"，没有这句提示就只能拔电重来。
+  q_repair = mk_label(p, font_mix_12(), 0x3A4048,
+                      "tap the pill up there to pair again", HEAD_X, 300);
+  lv_obj_set_width(q_repair, HEAD_W);
+  lv_obj_set_style_text_align(q_repair, LV_TEXT_ALIGN_CENTER, 0);
+  show(q_repair, false);
+
+  for (int i = 0; i < Q_ROWS; i++) {
+    int y = Q_ROW_Y + i * Q_ROW_H;
+
+    q_card[i] = lv_obj_create(p);
+    lv_obj_set_size(q_card[i], HEAD_W, Q_CARD_H);
+    lv_obj_set_pos(q_card[i], HEAD_X, y);
+    lv_obj_set_style_bg_color(q_card[i], lv_color_hex(0x0E0E0E), 0);
+    lv_obj_set_style_bg_opa(q_card[i], LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(q_card[i], 18, 0);
+    lv_obj_set_style_border_width(q_card[i], 0, 0);
+    lv_obj_set_style_pad_all(q_card[i], 0, 0);
+    lv_obj_clear_flag(q_card[i], LV_OBJ_FLAG_SCROLLABLE);
+    show(q_card[i], false);
+
+    // 身份块：14% 身份色圆底 + 品牌图元（AgentMeter 同款：圆底 0.14 不透明度）
+    q_chip[i] = lv_obj_create(q_card[i]);
+    lv_obj_set_size(q_chip[i], Q_CHIP, Q_CHIP);
+    lv_obj_set_pos(q_chip[i], 16, 14);
+    lv_obj_set_style_radius(q_chip[i], LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(q_chip[i], 0, 0);
+    lv_obj_set_style_pad_all(q_chip[i], 0, 0);
+    lv_obj_set_style_bg_color(q_chip[i], lv_color_hex(0x94A3B8), 0);
+    lv_obj_set_style_bg_opa(q_chip[i], LV_OPA_20, 0);
+    lv_obj_clear_flag(q_chip[i], LV_OBJ_FLAG_SCROLLABLE);
+
+    // 图元先全建，apply 时按 provider 只显示一个（换 provider 不用重建控件）
+    q_mark[i][MK_CUBE][0]  = mk_mark(q_chip[i], P_HEX, 7);
+    q_mark[i][MK_CUBE][1]  = mk_mark(q_chip[i], P_HEX_A, 3);
+    q_mark[i][MK_CUBE][2]  = mk_mark(q_chip[i], P_HEX_B, 2);
+    q_mark[i][MK_STAR][0]  = mk_mark(q_chip[i], P_STAR_A, 2);
+    q_mark[i][MK_STAR][1]  = mk_mark(q_chip[i], P_STAR_B, 2);
+    q_mark[i][MK_STAR][2]  = mk_mark(q_chip[i], P_STAR_C, 2);
+    q_mark[i][MK_SPARK][0] = mk_mark(q_chip[i], P_SPARK, 9);
+
+    q_chip_lb[i] = lv_label_create(q_chip[i]);
+    lv_obj_set_style_text_font(q_chip_lb[i], &lv_font_montserrat_16, 0);
+    lv_label_set_text(q_chip_lb[i], "");
+    lv_obj_center(q_chip_lb[i]);
+    show(q_chip_lb[i], false);
+
+    q_name[i] = mk_label(q_card[i], font_mix_18(), 0xEDEDED, "", 70, 12);
+    lv_obj_set_width(q_name[i], 190);   // 右边留 130 给百分比，超长用省略号
+    lv_label_set_long_mode(q_name[i], LV_LABEL_LONG_DOT);
+
+    q_pct[i] = lv_label_create(q_card[i]);
+    lv_obj_set_style_text_font(q_pct[i], &lv_font_montserrat_30, 0);
+    lv_obj_set_style_text_color(q_pct[i], lv_color_hex(C_TEXT), 0);
+    lv_label_set_text(q_pct[i], "");
+    lv_obj_set_width(q_pct[i], 130);
+    lv_obj_set_style_text_align(q_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(q_pct[i], HEAD_W - 130 - 16, 8);
+
+    // 余额前面的符号（¥ 之类）单独一个 18 号标签贴在数字左边：Montserrat
+    // 没有 U+00A5，30 号字画出来是个空心方块；中文回退字模只有 18 号，
+    // 硬塞进 30 号里会一小一大，所以拆开画（版式上也更像正经的价格排版）。
+    q_cur[i] = mk_label(q_card[i], font_mix_18(), 0xB6BBC2, "", 0, 0);
+
+    q_sub[i] = mk_label(q_card[i], font_mix_14(), 0x7E848D, "", 70, 38);
+    lv_obj_set_width(q_sub[i], 326);
+    lv_label_set_long_mode(q_sub[i], LV_LABEL_LONG_DOT);
+
+    // 进度条：8px 粗、两端圆头，占满卡宽减内边距
+    q_bar[i] = lv_bar_create(q_card[i]);
+    lv_obj_set_size(q_bar[i], HEAD_W - 32, 8);
+    lv_obj_set_pos(q_bar[i], 16, Q_BAR_Y);
+    lv_bar_set_range(q_bar[i], 0, 100);
+    lv_bar_set_value(q_bar[i], 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(q_bar[i], lv_color_hex(0x1C1C1E), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(q_bar[i], LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(q_bar[i], 4, LV_PART_MAIN);
+    lv_obj_set_style_radius(q_bar[i], 4, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(q_bar[i], lv_color_hex(C_OK), LV_PART_INDICATOR);
+    show(q_bar[i], false);
+  }
+
+  mk_dots(p, UI_V_QUOTA);
+  return p;
+}
+
+// 走势线：配额 60 秒采一次，十分钟只有两个点，画出来就是一根横在空白里的
+// 直线——信息量约等于零，却是整页最显眼的东西。已删（模型里的 hist 环保留，
+// 桥接还在采，将来真想画迷你图时数据还在）。
+// fs 里通常已经带了 fv 的数字（"$1.00 used · resets in 4d"），
+// 重复一遍就变成两句一样的话，所以先看包含关系。
+static const char *sub_line(const Quota *q, char *buf, size_t n) {
+  bool has = q->value[0] && strstr(q->sub, q->value) != nullptr;
+  if (q->pct < 0 || !q->value[0]) {
+    snprintf(buf, n, "%s", q->sub[0] ? q->sub : q->value);
+  } else if (has || !q->sub[0]) {
+    snprintf(buf, n, "%s", q->sub[0] ? q->sub : q->value);
+  } else {
+    snprintf(buf, n, "%s  ·  %s", q->value, q->sub);
+  }
+  return buf;
+}
+
+static void apply_quota(const Buddy *m) {
+  static int8_t last_pct[Q_ROWS] = { -2, -2, -2 };
+
+  int n = m->qn < Q_ROWS ? m->qn : Q_ROWS;
+  show(q_empty, n == 0);
+  show(q_repair, n == 0);
+
+  for (int i = 0; i < Q_ROWS; i++) {
+    bool on = i < n;
+    show(q_card[i], on);
+    show(q_chip[i], on);
+    show(q_name[i], on);
+    show(q_pct[i], on);
+    show(q_sub[i], on);
+    if (!on) { last_pct[i] = -2; show(q_bar[i], false); continue; }
+
+    const Quota *q = &m->q[i];
+    uint32_t idc = ident_col(q->name);
+
+    lv_obj_set_style_bg_color(q_chip[i], lv_color_hex(idc), 0);
+    lv_obj_set_style_text_color(q_chip_lb[i], lv_color_hex(idc), 0);
+
+    int mk = mark_of(q->name);
+    for (int k = 0; k < MK_COUNT; k++)
+      for (int s = 0; s < 3; s++)
+        if (q_mark[i][k][s]) {
+          lv_obj_set_style_line_color(q_mark[i][k][s], lv_color_hex(idc), 0);
+          show(q_mark[i][k][s], k == mk);
+        }
+    // 不认识的 provider：圆底 + 首字母，和以前一样
+    show(q_chip_lb[i], mk < 0);
+    char ini[2] = { q->name[0] ? q->name[0] : '?', 0 };
+    lv_label_set_text(q_chip_lb[i], mk < 0 ? ini : "");
+
+    lv_label_set_text(q_name[i], q->name);
+
+    if (q->pct < 0) {
+      // 余额型：没有分母，进度条不画，右侧的数字自己居中占住整张卡的高度。
+      // 前导符号（"¥"、"$"、"RMB " 之类）剥到 q_cur 里用小字画，见建卡处注释。
+      const char *v = q->value;
+      const char *p = v;
+      while (*p && !((*p >= '0' && *p <= '9') || *p == '-' || *p == '+')) p++;
+      char pre[10];
+      size_t pn = (size_t)(p - v);
+      if (pn >= sizeof(pre)) pn = sizeof(pre) - 1;
+      memcpy(pre, v, pn);
+      pre[pn] = 0;
+      lv_obj_set_style_text_font(q_pct[i], &lv_font_montserrat_24, 0);
+      lv_obj_set_style_text_color(q_pct[i], lv_color_hex(0xB6BBC2), 0);
+      lv_label_set_text(q_pct[i], *p ? p : v);
+      lv_obj_set_width(q_pct[i], LV_SIZE_CONTENT);   // 宽度跟着数字走，符号才贴得住
+      lv_obj_align(q_pct[i], LV_ALIGN_RIGHT_MID, -16, 0);
+      lv_label_set_text(q_cur[i], pre);
+      show(q_cur[i], pre[0] != 0);
+      if (pre[0]) {
+        // 18 号符号 vs 24 号数字：往下压 4px 让两者视觉上落在同一条基线上
+        lv_obj_align_to(q_cur[i], q_pct[i], LV_ALIGN_OUT_LEFT_MID, -2, 4);
+      }
+      show(q_bar[i], false);
+    } else {
+      show(q_cur[i], false);
+      lv_obj_set_style_text_font(q_pct[i], &lv_font_montserrat_30, 0);
+      lv_obj_set_style_text_color(q_pct[i], lv_color_hex(C_TEXT), 0);
+      lv_obj_set_width(q_pct[i], 130);
+      lv_obj_set_style_text_align(q_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
+      lv_obj_set_pos(q_pct[i], HEAD_W - 130 - 16, 8);
+      char b[8];
+      snprintf(b, sizeof(b), "%d%%", (int)q->pct);
+      lv_label_set_text(q_pct[i], b);
+      show(q_bar[i], true);
+
+      // 配额 60 秒才变一次；值没变就别碰进度条，否则动画每 400ms 重启一次
+      if (last_pct[i] != q->pct) {
+        lv_bar_set_value(q_bar[i], (int)q->pct, LV_ANIM_ON);
+        lv_obj_set_style_bg_color(q_bar[i], lv_color_hex(quota_col(q->pct)),
+                                  LV_PART_INDICATOR);
+        last_pct[i] = q->pct;
+      }
+    }
+
+    char sub[96];
+    lv_label_set_text(q_sub[i], sub_line(q, sub, sizeof(sub)));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 页 1 · TASKS
+// ---------------------------------------------------------------------------
+static lv_obj_t *arc;
+static lv_obj_t *lb_proj, *lb_needs, *lb_state, *lb_action, *lb_detail;
+static lv_obj_t *lb_model, *lb_step, *lb_time;
+static int g_last_agg = -1;
+
+static lv_obj_t *list;
+static lv_obj_t *grp[BUDDY_MAX_SESSIONS];        // 分组标题："DSH · 2"
+static lv_obj_t *row[BUDDY_MAX_SESSIONS];
+static lv_obj_t *row_badge[BUDDY_MAX_SESSIONS];  // 左侧字母徽章（D / C / W）
+static lv_obj_t *row_badge_lb[BUDDY_MAX_SESSIONS];
+static lv_obj_t *row_name[BUDDY_MAX_SESSIONS];
+static lv_obj_t *row_state[BUDDY_MAX_SESSIONS];
+static lv_obj_t *row_detail[BUDDY_MAX_SESSIONS];
+
+// 每家的颜色和字母。图标不用从网上下载：480×480 上一枚 28px 的圆角方块配
+// 一个字母，比缩到 28px 的品牌 logo 更清楚，也不用担心素材分辨率和授权。
+static int agent_rank(const char *ag) {
+  if (ag && !strcmp(ag, "ds")) return 0;
+  if (ag && !strcmp(ag, "cu")) return 1;
+  if (ag && !strcmp(ag, "wb")) return 2;
+  return 3;
+}
+static const char *agent_title(const char *ag) {
+  if (ag && !strcmp(ag, "ds")) return "DSH";
+  if (ag && !strcmp(ag, "cu")) return "CURSOR";
+  if (ag && !strcmp(ag, "wb")) return "WORKBUDDY";
+  return "OTHER";
+}
+static const char *agent_initial(const char *ag) {
+  if (ag && !strcmp(ag, "ds")) return "D";
+  if (ag && !strcmp(ag, "cu")) return "C";
+  if (ag && !strcmp(ag, "wb")) return "W";
+  return "?";
+}
+static uint32_t agent_hex(const char *ag) {
+  if (ag && !strcmp(ag, "ds")) return 0x4D6BFE;   // DSH / DeepSeek 蓝
+  if (ag && !strcmp(ag, "cu")) return 0x8B5CF6;   // Cursor 紫
+  if (ag && !strcmp(ag, "wb")) return 0x14B8A6;   // WorkBuddy 青
+  return 0x6B7280;                                // 认不出来的：中性灰
+}
+
+// 圆环的“在跑”动画：固定一段 100° 的弧，然后转整个圆环。
+// 以前的写法是每帧重设起止角度 (v, v+100)，v 又只跑到 360 —— 末尾那 100°
+// 会被 LVGL 夹到 360 上，弧长被压扁；更要命的是 ui_tick 每秒的 slow 刷新
+// 都会重新 ui_apply → ring_for 重启动画，于是每秒跳回起点的 0°，
+// 看上去就是“卡在一个位置来回抖”。改成旋转属性后 360→0 是同一个位置，
+// 循环处看不出接缝，相位也不会被刷新打断（ring_for 里还加了同状态短路）。
+static void anim_cb(void *var, int32_t v) {
+  lv_arc_set_rotation((lv_obj_t *)var, (uint16_t)v);
+}
+
+static void ring_for(uint8_t st) {
+  static int last = -1;
+  if (st == last) return;      // 同一个状态重复调用：别把转着的动画拨回 0°
+  last = st;
+
+  uint32_t col = state_hex(st);
+  lv_obj_set_style_arc_color(arc, lv_color_hex(col), LV_PART_INDICATOR);
+  lv_anim_del(arc, anim_cb);
+  lv_arc_set_rotation(arc, 0);
+  lv_arc_set_angles(arc, 0, 100);       // 跟着转的是这一段弧
+
+  lv_anim_t a;
+  switch (st) {
+    case BS_THINK:
+      lv_anim_init(&a); lv_anim_set_var(&a, arc);
+      lv_anim_set_exec_cb(&a, anim_cb); lv_anim_set_values(&a, 0, 360);
+      lv_anim_set_time(&a, 1100);
+      lv_anim_set_path_cb(&a, lv_anim_path_linear);   // 缓动会让转速忽快忽慢
+      lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+      lv_anim_start(&a);
+      break;
+    case BS_WORK:
+      lv_anim_init(&a); lv_anim_set_var(&a, arc);
+      lv_anim_set_exec_cb(&a, anim_cb); lv_anim_set_values(&a, 0, 360);
+      lv_anim_set_time(&a, 2600);
+      lv_anim_set_path_cb(&a, lv_anim_path_linear);
+      lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+      lv_anim_start(&a);
+      break;
+    case BS_WAIT:
+      lv_arc_set_angles(arc, 0, 270);   break;
+    case BS_DONE:
+    case BS_ERR:
+    case BS_IDLE:
+      lv_arc_set_angles(arc, 0, 360);   break;
+    default:
+      lv_arc_set_angles(arc, 0, 0);     break;
+  }
+}
+
+static lv_obj_t *build_sessions(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+
+  mk_head(p, UI_V_TASKS);
+
+  // 单会话版式下整页都可以点：大圆环里没什么可点的，就让整块空白都当按钮
+  lv_obj_add_event_cb(p, single_tap_cb, LV_EVENT_CLICKED, NULL);
+
+  // 分区标题用动态内容：单会话是 agent 名字，多会话是"几个在跑"。
+  // 原来这里是一枚浮在中间的状态词，换成顶栏胶囊之后就不需要了。
+  lb_proj = mk_label(p, font_mix_12(), C_MUTED, "TASKS", HEAD_X, 74);
+  lv_obj_set_width(lb_proj, 250);
+  lv_label_set_long_mode(lb_proj, LV_LABEL_LONG_DOT);
+
+  lb_needs = lv_label_create(p);
+  lv_obj_set_style_text_font(lb_needs, font_mix_14(), 0);
+  lv_obj_set_style_text_color(lb_needs, lv_color_hex(C_ACC), 0);
+  lv_obj_set_width(lb_needs, 160);
+  lv_obj_set_style_text_align(lb_needs, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_pos(lb_needs, HEAD_R - 160, 73);
+  lv_label_set_text(lb_needs, "");
+
+  arc = lv_arc_create(p);
+  lv_obj_set_size(arc, 296, 296);
+  lv_obj_align(arc, LV_ALIGN_TOP_MID, 0, 92);
+  lv_arc_set_rotation(arc, 0);
+  lv_arc_set_bg_angles(arc, 0, 360);
+  lv_arc_set_angles(arc, 0, 360);
+  lv_obj_remove_style(arc, NULL, LV_PART_KNOB);
+  lv_obj_clear_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(arc, 14, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(arc, 14, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(arc, lv_color_hex(C_TRACK), LV_PART_MAIN);
+
+  lb_state = lv_label_create(arc);
+  lv_obj_set_style_text_font(lb_state, &lv_font_montserrat_30, 0);
+  lv_obj_set_style_text_color(lb_state, lv_color_hex(C_TEXT), 0);
+  lv_label_set_text(lb_state, "OFFLINE");
+  lv_obj_align(lb_state, LV_ALIGN_CENTER, 0, -14);
+
+  lb_action = lv_label_create(arc);
+  lv_obj_set_style_text_font(lb_action, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_color(lb_action, lv_color_hex(C_DIM), 0);
+  lv_label_set_text(lb_action, "");
+  lv_obj_align(lb_action, LV_ALIGN_CENTER, 0, 22);
+
+  lb_detail = mk_label(p, font_mix_12(), C_MUTED, "", 40, 396);
+  lv_obj_set_width(lb_detail, 400);
+  lv_obj_set_style_text_align(lb_detail, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_long_mode(lb_detail, LV_LABEL_LONG_DOT);
+
+  lb_model = mk_label(p, font_mix_14(), C_MUTED, "", 34, 426);
+  lb_step  = mk_label(p, font_mix_14(), C_MUTED, "", 210, 426);
+  lb_time  = mk_label(p, font_mix_14(), C_MUTED, "", 400, 426);
+
+  list = lv_obj_create(p);
+  lv_obj_set_size(list, 412, 296);
+  lv_obj_set_pos(list, 34, 92);
+  lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(list, 0, 0);
+  lv_obj_set_style_pad_all(list, 0, 0);
+  lv_obj_clear_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+  // 不用 flex：分组标题和行是交替出现的，位置按 y 逐个算更省事
+  // （见 apply_list：标题 22 + 行 54 + 行距 6，两组的预算 272 <= 296）。
+  show(list, false);
+
+  for (int i = 0; i < BUDDY_MAX_SESSIONS; i++) {
+    grp[i] = mk_label(list, font_mix_12(), C_MUTED, "", 0, 0);
+    lv_label_set_text(grp[i], "");
+    show(grp[i], false);
+  }
+
+  for (int i = 0; i < BUDDY_MAX_SESSIONS; i++) {
+    row[i] = lv_obj_create(list);
+    lv_obj_set_size(row[i], 412, 48);
+    lv_obj_set_style_bg_color(row[i], lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_bg_opa(row[i], LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(row[i], 14, 0);
+    lv_obj_set_style_border_width(row[i], 0, 0);
+    lv_obj_set_style_pad_all(row[i], 0, 0);
+    lv_obj_clear_flag(row[i], LV_OBJ_FLAG_SCROLLABLE);
+
+    // 字母徽章顶替原来的左侧色条：状态色已经由状态词表达了，
+    // 那个位置留给"这是哪家的任务"更有用。
+    row_badge[i] = lv_obj_create(row[i]);
+    lv_obj_set_size(row_badge[i], 24, 24);
+    lv_obj_set_pos(row_badge[i], 12, 12);
+    lv_obj_set_style_radius(row_badge[i], 8, 0);
+    lv_obj_set_style_border_width(row_badge[i], 0, 0);
+    lv_obj_set_style_pad_all(row_badge[i], 0, 0);
+    lv_obj_set_style_bg_opa(row_badge[i], LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(row_badge[i], lv_color_hex(0x6B7280), 0);
+    lv_obj_clear_flag(row_badge[i], LV_OBJ_FLAG_SCROLLABLE);
+    row_badge_lb[i] = lv_label_create(row_badge[i]);
+    lv_obj_set_style_text_font(row_badge_lb[i], font_mix_14(), 0);
+    lv_obj_set_style_text_color(row_badge_lb[i], lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(row_badge_lb[i], "?");
+    lv_obj_center(row_badge_lb[i]);
+
+    row_name[i] = mk_label(row[i], font_mix_20(), C_TEXT, "", 48, 0);
+    lv_obj_set_width(row_name[i], 240);           // 给右边的状态词留位置，中文标题超长用省略号
+    lv_label_set_long_mode(row_name[i], LV_LABEL_LONG_DOT);
+    row_state[i] = lv_label_create(row[i]);
+    lv_obj_set_style_text_font(row_state[i], font_mix_14(), 0);
+    lv_label_set_text(row_state[i], "");
+    lv_obj_align(row_state[i], LV_ALIGN_TOP_RIGHT, -14, 6);
+
+    row_detail[i] = mk_label(row[i], font_mix_14(), C_MUTED, "", 48, 25);
+    lv_obj_set_width(row_detail[i], 330);
+    lv_label_set_long_mode(row_detail[i], LV_LABEL_LONG_DOT);
+    lv_obj_add_event_cb(row[i], row_tap_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    show(row[i], false);
+  }
+
+  mk_dots(p, UI_V_TASKS);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// 页 1 · DEVICES
+// ---------------------------------------------------------------------------
+enum { DV_WIFI, DV_IP, DV_RSSI, DV_BATT, DV_CLIENT, DV_PUSH, DV_COUNT };
+static lv_obj_t *dv_val[DV_COUNT];
+static const char *DV_KEY[DV_COUNT] = {
+  "WiFi", "Address", "Signal", "Battery", "Computer", "Last frame"
+};
+
+static lv_obj_t *build_devices(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+
+  mk_head(p, UI_V_DEVICES);
+  mk_section(p, "DEVICE", false);
+
+  for (int i = 0; i < DV_COUNT; i++) {
+    int y = 92 + i * 56;
+    lv_obj_t *r = lv_obj_create(p);
+    lv_obj_set_size(r, 412, 46);
+    lv_obj_set_pos(r, 34, y);
+    lv_obj_set_style_bg_color(r, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(r, 12, 0);
+    lv_obj_set_style_border_width(r, 0, 0);
+    lv_obj_set_style_pad_all(r, 0, 0);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+
+    mk_label(r, font_mix_18(), C_MUTED, DV_KEY[i], 16, 14);
+    dv_val[i] = mk_label(r, font_mix_18(), C_TEXT, "-", 150, 14);
+    lv_obj_set_width(dv_val[i], 246);
+    lv_obj_set_style_text_align(dv_val[i], LV_TEXT_ALIGN_RIGHT, 0);
+  }
+
+  mk_dots(p, UI_V_DEVICES);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// 页 2 · SETTINGS
+// ---------------------------------------------------------------------------
+static lv_obj_t *st_pct;
+
+static void bright_evt(lv_event_t *e) {
+  lv_obj_t *s = lv_event_get_target(e);
+  int v = (int)lv_slider_get_value(s);
+  g_bright = v;
+  if (g_bright_cb) g_bright_cb(v);
+  char b[8];
+  snprintf(b, sizeof(b), "%d", v * 100 / 255);
+  lv_label_set_text(st_pct, b);
+}
+
+static void reboot_evt(lv_event_t *e) {
+  (void)e;
+  delay(80);
+  ESP.restart();
+}
+
+static void forget_evt(lv_event_t *e) {
+  (void)e;
+  extern void buddy_forget_wifi();
+  buddy_forget_wifi();
+}
+
+static lv_obj_t *build_settings(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+
+  mk_head(p, UI_V_SETTINGS);
+  mk_section(p, "SETTINGS", false);
+
+  mk_label(p, font_mix_18(), C_MUTED, "Brightness", 42, 104);
+  st_pct = mk_label(p, font_mix_18(), C_TEXT, "70", 380, 104);
+
+  lv_obj_t *s = lv_slider_create(p);
+  lv_obj_set_size(s, 396, 6);
+  lv_obj_set_pos(s, 42, 136);
+  lv_slider_set_range(s, 40, 255);
+  lv_slider_set_value(s, g_bright, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(s, lv_color_hex(C_TRACK), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(s, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(s, lv_color_hex(C_TEXT), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(s, lv_color_hex(C_TEXT), LV_PART_KNOB);
+  lv_obj_set_style_pad_all(s, 0, LV_PART_KNOB);
+  lv_obj_add_event_cb(s, bright_evt, LV_EVENT_VALUE_CHANGED, nullptr);
+
+  // 喝水提醒：整行可点，点一下在 30 / 45 / 60 / off 之间切（设备上没有下拉框，
+  // 循环切换是最省事也最不会点错的控件）
+  lv_obj_t *wrow = lv_obj_create(p);
+  lv_obj_set_size(wrow, 396, 30);
+  lv_obj_set_pos(wrow, 42, 146);
+  lv_obj_set_style_bg_opa(wrow, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(wrow, 0, 0);
+  lv_obj_set_style_pad_all(wrow, 0, 0);
+  lv_obj_clear_flag(wrow, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(wrow, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(wrow, water_cycle_cb, LV_EVENT_CLICKED, NULL);
+
+  mk_label(wrow, font_mix_18(), C_MUTED, "Water", 0, 5);
+  wt_row_lb = lv_label_create(wrow);
+  lv_obj_set_style_text_font(wt_row_lb, font_mix_18(), 0);
+  lv_obj_set_style_text_color(wt_row_lb, lv_color_hex(C_TEXT), 0);
+  lv_obj_set_width(wt_row_lb, 196);
+  lv_obj_set_style_text_align(wt_row_lb, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_pos(wt_row_lb, 200, 5);
+  lv_label_set_text(wt_row_lb, "every 45 min");
+
+  mk_btn(p, 42, 184, 190, 48, "Forget WiFi", forget_evt, nullptr);
+  mk_btn(p, 248, 184, 190, 48, "Reboot", reboot_evt, nullptr);
+
+  lv_obj_t *about = lv_obj_create(p);
+  lv_obj_set_size(about, 396, 128);
+  lv_obj_set_pos(about, 42, 252);
+  lv_obj_set_style_bg_color(about, lv_color_hex(C_CARD), 0);
+  lv_obj_set_style_bg_opa(about, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(about, 16, 0);
+  lv_obj_set_style_border_width(about, 0, 0);
+  lv_obj_clear_flag(about, LV_OBJ_FLAG_SCROLLABLE);
+
+  mk_label(about, &lv_font_montserrat_16, C_TEXT, "AgentDeck", 20, 18);
+  mk_label(about, &lv_font_montserrat_14, C_MUTED,
+           "firmware " BUDDY_FW_VERSION, 20, 44);
+  mk_label(about, &lv_font_montserrat_14, C_MUTED,
+           BUDDY_CHIP_LABEL, 20, 66);
+  mk_label(about, &lv_font_montserrat_14, C_MUTED,
+           "bridge :8788   device :80", 20, 88);
+
+  mk_dots(p, UI_V_SETTINGS);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// 配对页（未配对时全屏）
+//
+// 方向：设备是申请方。屏幕广播找电脑 → 选中一台 → 触摸键盘输 6 位码。
+// 码在电脑上显示，设备只负责输——这样"谁批准谁"一目了然。
+// ---------------------------------------------------------------------------
+// caption 必须在 ref 里：它只是"已配对"这一组的一部分，扫描/输码/配网页都不该
+// 看到它。曾经它是匿名创建的（没有变量、也从不 show(false)），结果那块 "is
+// paired with this screen" 永远挂在扫描页第一张卡片上——就是"上一步的内容还
+// 叠在新页面上"那个 bug 的全部原因。
+static lv_obj_t *pr_scan, *pr_key, *pr_client, *pr_unpair, *pr_caption;
+
+static lv_obj_t *sc_status, *sc_empty;
+static lv_obj_t *sc_row[NET_MAX_HOSTS], *sc_name[NET_MAX_HOSTS], *sc_ip[NET_MAX_HOSTS];
+static lv_obj_t *k_d1, *k_d2, *k_msg;
+static lv_obj_t *wifi_btn;
+
+// 配网：热点列表 + 密码键盘
+static lv_obj_t *pr_ap, *pr_pw;
+static lv_obj_t *ap_status, *ap_row[NET_MAX_AP], *ap_name[NET_MAX_AP], *ap_meta[NET_MAX_AP];
+static lv_obj_t *pw_ssid, *pw_text, *pw_msg;
+static int  g_wifi_page = 0;          // 0=不在配网  1=热点列表  2=密码
+static char g_ap_ssid[33] = "";
+static char g_pwd[64] = "";
+static bool g_shift = false;
+static int  g_layer = 0;              // 0=字母  1=数字符号
+static lv_obj_t *pk[26];              // 26 个字母键的 label
+
+static char g_code[8] = "";
+static int  g_sel = -1;
+
+static void ui_pair_show(bool scan, bool key, bool paired);
+
+static void code_repaint() {
+  char a[4], b[4];
+  for (int i = 0; i < 3; i++) {
+    a[i] = g_code[i] ? g_code[i] : '_';
+    b[i] = g_code[i + 3] ? g_code[i + 3] : '_';
+  }
+  a[3] = b[3] = 0;
+  lv_label_set_text(k_d1, a);
+  lv_label_set_text(k_d2, b);
+}
+
+static void scan_evt(lv_event_t *e) {
+  g_sel = (int)(intptr_t)lv_event_get_user_data(e);
+  g_code[0] = 0;
+  lv_label_set_text(k_msg, "");
+  code_repaint();
+  ui_pair_show(false, true, false);
+}
+
+static void rescan_evt(lv_event_t *e) {
+  (void)e;
+  net_scan_start();
+  ui_pair_show(true, false, false);
+}
+
+static void back_evt(lv_event_t *e) {
+  (void)e;
+  g_sel = -1;
+  net_scan_start();
+  ui_pair_show(true, false, false);
+}
+
+static void key_evt(lv_event_t *e) {
+  const char *k = (const char *)lv_event_get_user_data(e);
+  int n = (int)strlen(g_code);
+
+  if (!strcmp(k, "del")) {
+    if (n) g_code[n - 1] = 0;
+  } else if (!strcmp(k, "ok")) {
+    if (n != 6) {
+      lv_label_set_text(k_msg, "need 6 digits");
+      return;
+    }
+    lv_label_set_text(k_msg, "pairing...");
+    net_pair_submit(g_sel, g_code);     // 成功后由 net 回调切页
+    return;
+  } else if (n < 6) {
+    g_code[n] = k[0];
+    g_code[n + 1] = 0;
+  }
+  lv_label_set_text(k_msg, "");
+  code_repaint();
+}
+
+static void unpair_evt(lv_event_t *e) {
+  (void)e;
+  net_unpair();
+  net_scan_start();
+  ui_pair_show(true, false, false);
+  ui_go(UI_V_PAIR);
+}
+
+// 键盘按键：比 mk_btn 大一号字
+static lv_obj_t *mk_key(lv_obj_t *parent, int x, int y, int w, int h,
+                        const char *text, lv_event_cb_t cb, void *ud) {
+  lv_obj_t *b = mk_btn(parent, x, y, w, h, text, cb, ud);
+  lv_obj_t *l = lv_obj_get_child(b, 0);
+  if (l) lv_obj_set_style_text_font(l, &lv_font_montserrat_32, 0);
+  return b;
+}
+
+// ---------------------------------------------------------------------------
+// 配网页（真机第一次开机用）
+//
+// 新板子出厂是纯 AP，屏上没有网就找不到电脑，配对流程整条走不通。
+// 所以先在屏上把 WiFi 填了：扫热点 → 点一个 → 屏上键盘输密码。
+// 密码不比配对码，字母数字符号都要，所以是 26 键 + 数字层，不是 3×4 数字键盘。
+// ---------------------------------------------------------------------------
+static const char *K_L1 = "qwertyuiop";
+static const char *K_L2 = "asdfghjkl";
+static const char *K_L3 = "zxcvbnm";
+static const char *K_N1 = "1234567890";
+static const char *K_N2 = "-_=+@.:/#";
+static const char *K_N3 = "$%&()~^";
+
+static lv_obj_t *k_shift, *k_layer;
+
+static char key_char(int i) {
+  const char *row = g_layer ? (i < 10 ? K_N1 : (i < 19 ? K_N2 : K_N3))
+                            : (i < 10 ? K_L1 : (i < 19 ? K_L2 : K_L3));
+  int k = i < 10 ? i : (i < 19 ? i - 10 : i - 19);
+  char c = row[k];
+  if (!g_layer && g_shift && c >= 'a' && c <= 'z') c = (char)(c - 32);
+  return c;
+}
+
+static void pwd_repaint() {
+  int n = (int)strlen(g_pwd);
+  if (!n) {
+    lv_label_set_text(pw_text, "password");
+    lv_obj_set_style_text_color(pw_text, lv_color_hex(C_MUTED), 0);
+    return;
+  }
+  const char *p = n > 24 ? g_pwd + (n - 24) : g_pwd;
+  char b[40];
+  snprintf(b, sizeof(b), "%s%s", n > 24 ? "..." : "", p);
+  lv_label_set_text(pw_text, b);
+  lv_obj_set_style_text_color(pw_text, lv_color_hex(C_TEXT), 0);
+}
+
+static void pwd_relabel() {
+  char c[2] = {0, 0};
+  for (int i = 0; i < 26; i++) {
+    if (!pk[i]) continue;
+    c[0] = key_char(i);
+    lv_label_set_text(pk[i], c);
+  }
+  if (k_shift) {
+    lv_obj_t *l = lv_obj_get_child(k_shift, 0);
+    if (l) lv_obj_set_style_text_color(l, lv_color_hex(g_shift ? C_ACC : C_TEXT), 0);
+  }
+  if (k_layer) {
+    lv_obj_t *l = lv_obj_get_child(k_layer, 0);
+    if (l) lv_label_set_text(l, g_layer ? "abc" : "123");
+  }
+}
+
+static void wifi_show(int page) {
+  g_wifi_page = page;
+  show(pr_ap, page == 1);
+  show(pr_pw, page == 2);
+  show(pr_scan, page == 0);
+  show(pr_key, false);
+  show(pr_client, false);
+  show(pr_unpair, false);
+  show(pr_caption, false);
+  if (page == 2) {
+    lv_label_set_text(pw_ssid, g_ap_ssid);
+    lv_label_set_text(pw_msg, "");
+    // 上一次失败留下的红字不能带进下一次，否则一进来就像又错了
+    lv_obj_set_style_text_color(pw_msg, lv_color_hex(C_DIM), 0);
+    pwd_repaint();
+  }
+}
+
+static void pwd_char_evt(lv_event_t *e) {
+  if (net_wifi_stage() == 1) return;    // 正在握手，别改密码了
+  net_wifi_stage_reset();               // 一动键盘就算重新开始，别让"密码错"红字反复刷回来
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  int n = (int)strlen(g_pwd);
+  if (i >= 0 && i < 26 && n < 63) {
+    g_pwd[n] = key_char(i);
+    g_pwd[n + 1] = 0;
+  }
+  lv_label_set_text(pw_msg, "");
+  lv_obj_set_style_text_color(pw_msg, lv_color_hex(C_DIM), 0);
+  pwd_repaint();
+}
+
+static void pwd_del_evt(lv_event_t *e) {
+  (void)e;
+  if (net_wifi_stage() == 1) return;
+  net_wifi_stage_reset();
+  int n = (int)strlen(g_pwd);
+  if (n) g_pwd[n - 1] = 0;
+  lv_label_set_text(pw_msg, "");
+  lv_obj_set_style_text_color(pw_msg, lv_color_hex(C_DIM), 0);
+  pwd_repaint();
+}
+
+static void pwd_space_evt(lv_event_t *e) {
+  (void)e;
+  if (net_wifi_stage() == 1) return;
+  net_wifi_stage_reset();
+  int n = (int)strlen(g_pwd);
+  if (n < 63) { g_pwd[n] = ' '; g_pwd[n + 1] = 0; }
+  pwd_repaint();
+}
+
+static void pwd_shift_evt(lv_event_t *e) {
+  (void)e;
+  g_shift = !g_shift;
+  pwd_relabel();
+}
+
+static void pwd_layer_evt(lv_event_t *e) {
+  (void)e;
+  g_layer = !g_layer;
+  g_shift = false;
+  pwd_relabel();
+}
+
+static void pwd_ok_evt(lv_event_t *e) {
+  (void)e;
+  if (!g_ap_ssid[0] || net_wifi_stage() == 1) return;
+  if (!g_pwd[0]) {
+    lv_label_set_text(pw_msg, "type the password first");
+    lv_obj_set_style_text_color(pw_msg, lv_color_hex(0xEF4444), 0);
+    return;
+  }
+  lv_label_set_text(pw_msg, "connecting...");
+  lv_obj_set_style_text_color(pw_msg, lv_color_hex(C_DIM), 0);
+  net_wifi_apply(g_ap_ssid, g_pwd);
+}
+
+static void ap_evt(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  WifiAp ap;
+  if (!net_wifi_ap_get(i, &ap)) return;
+  snprintf(g_ap_ssid, sizeof(g_ap_ssid), "%s", ap.ssid);
+  g_pwd[0] = 0;
+  g_shift = false;
+  g_layer = 0;
+  net_wifi_stage_reset();
+
+  // 开放网络没有密码可输，点了就直接连，别让用户对着空键盘点 OK
+  if (ap.open) {
+    wifi_show(2);
+    lv_label_set_text(pw_text, "open network");
+    lv_obj_set_style_text_color(pw_text, lv_color_hex(C_MUTED), 0);
+    lv_label_set_text(pw_msg, "connecting...");
+    lv_obj_set_style_text_color(pw_msg, lv_color_hex(C_DIM), 0);
+    net_wifi_apply(ap.ssid, "");
+    return;
+  }
+
+  // 连过的网络：把上次的密码填回去，直接点 OK 就能重连
+  bool remembered = net_wifi_saved_pwd(ap.ssid, g_pwd, sizeof(g_pwd));
+  pwd_relabel();
+  wifi_show(2);
+  if (remembered) {
+    lv_label_set_text(pw_msg, "password remembered - tap OK");
+    lv_obj_set_style_text_color(pw_msg, lv_color_hex(C_DIM), 0);
+  }
+}
+
+static void wifi_evt(lv_event_t *e) {
+  (void)e;
+  net_wifi_stage_reset();
+  net_wifi_scan_start();
+  wifi_show(1);
+}
+
+static void wifi_back_evt(lv_event_t *e) {
+  (void)e;
+  ui_pair_show(true, false, false);
+  net_scan_start();
+}
+
+static void wifi_rescan_evt(lv_event_t *e) {
+  (void)e;
+  net_wifi_scan_start();
+}
+
+static void pwd_back_evt(lv_event_t *e) {
+  (void)e;
+  net_wifi_scan_start();
+  wifi_show(1);
+}
+
+static lv_obj_t *build_pair(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+
+  mk_label(p, &lv_font_montserrat_14, C_MUTED, "PAIR", 34, 30);
+
+  // ---- 扫描页 ----
+  pr_scan = mk_page(p);
+  mk_label(pr_scan, &lv_font_montserrat_18, C_DIM, "find your computer", 34, 48);
+  mk_btn(pr_scan, 296, 36, 150, 44, "Scan again", rescan_evt, nullptr);
+
+  sc_status = mk_label(pr_scan, &lv_font_montserrat_16, C_MUTED, "scanning...", 34, 92);
+
+  sc_empty = mk_label(pr_scan, &lv_font_montserrat_16, C_MUTED,
+                      "no computer found\nsame wifi? then Scan again", 34, 190);
+  lv_obj_set_width(sc_empty, 412);
+  lv_obj_set_style_text_align(sc_empty, LV_TEXT_ALIGN_CENTER, 0);
+  show(sc_empty, false);
+
+  for (int i = 0; i < NET_MAX_HOSTS; i++) {
+    lv_obj_t *r = lv_obj_create(pr_scan);
+    lv_obj_set_size(r, 412, 64);
+    lv_obj_set_pos(r, 34, 124 + i * 72);
+    lv_obj_set_style_bg_color(r, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(r, lv_color_hex(0x1A1A1A), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(r, 14, 0);
+    lv_obj_set_style_border_width(r, 0, 0);
+    lv_obj_set_style_pad_all(r, 0, 0);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(r, scan_evt, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+    sc_name[i] = mk_label(r, &lv_font_montserrat_20, C_TEXT, "PC", 18, 12);
+    sc_ip[i]   = mk_label(r, &lv_font_montserrat_14, C_MUTED, "", 18, 38);
+    sc_row[i]  = r;
+    show(r, false);
+  }
+
+  // ---- 输码页 ----
+  pr_key = mk_page(p);
+  mk_btn(pr_key, 34, 36, 70, 44, "<", back_evt, nullptr);
+  mk_label(pr_key, &lv_font_montserrat_16, C_DIM, "type the code from the pc", 120, 50);
+
+  k_d1 = mk_label(pr_key, &lv_font_montserrat_36, C_TEXT, "___", 118, 96);
+  k_d2 = mk_label(pr_key, &lv_font_montserrat_36, C_TEXT, "___", 258, 96);
+  lv_obj_set_style_text_letter_space(k_d1, 8, 0);
+  lv_obj_set_style_text_letter_space(k_d2, 8, 0);
+
+  k_msg = mk_label(pr_key, font_mix_14(), C_ACC, "", 34, 138);
+  lv_obj_set_width(k_msg, 412);
+  lv_obj_set_style_text_align(k_msg, LV_TEXT_ALIGN_CENTER, 0);
+
+  static const char *KEYS[12] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "del", "0", "ok"
+  };
+  static const char *SHOW[12] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "<", "0", "OK"
+  };
+  for (int i = 0; i < 12; i++) {
+    int x = 40 + (i % 3) * 134;
+    int y = 164 + (i / 3) * 82;
+    lv_obj_t *b = mk_key(pr_key, x, y, 120, 62, SHOW[i], key_evt, (void *)KEYS[i]);
+    if (i == 11) {   // OK 高亮：这是这一屏唯一的"提交"
+      lv_obj_set_style_bg_color(b, lv_color_hex(C_ACC), 0);
+      lv_obj_t *l = lv_obj_get_child(b, 0);
+      if (l) lv_obj_set_style_text_color(l, lv_color_hex(0x1A1200), 0);
+    }
+  }
+
+  // 没连上 WiFi 时，屏上唯一能自救的入口
+  wifi_btn = mk_btn(pr_scan, 34, 414, 412, 44, "WiFi setup", wifi_evt, nullptr);
+  show(wifi_btn, false);
+
+  // ---- 配网：热点列表 ----
+  pr_ap = mk_page(p);
+  mk_btn(pr_ap, 12, 34, 62, 40, "<", wifi_back_evt, nullptr);
+  mk_label(pr_ap, &lv_font_montserrat_16, C_DIM, "choose your wifi", 86, 44);
+  ap_status = mk_label(pr_ap, &lv_font_montserrat_14, C_MUTED, "searching...", 20, 78);
+  lv_obj_set_width(ap_status, 440);
+
+  for (int i = 0; i < 6; i++) {
+    lv_obj_t *r = lv_obj_create(pr_ap);
+    lv_obj_set_size(r, 440, 46);
+    lv_obj_set_pos(r, 20, 104 + i * 52);
+    lv_obj_set_style_bg_color(r, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(r, lv_color_hex(0x1A1A1A), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(r, 12, 0);
+    lv_obj_set_style_border_width(r, 0, 0);
+    lv_obj_set_style_pad_all(r, 0, 0);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(r, ap_evt, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+    ap_name[i] = mk_label(r, font_mix_18(), C_TEXT, "", 18, 12);
+    lv_obj_set_width(ap_name[i], 230);
+    ap_meta[i] = mk_label(r, &lv_font_montserrat_14, C_MUTED, "", 18, 15);
+    lv_obj_set_width(ap_meta[i], 404);
+    lv_obj_set_style_text_align(ap_meta[i], LV_TEXT_ALIGN_RIGHT, 0);
+    ap_row[i] = r;
+    show(r, false);
+  }
+
+  mk_btn(pr_ap, 20, 420, 440, 46, "Scan again", wifi_rescan_evt, nullptr);
+
+  // ---- 配网：密码 ----
+  pr_pw = mk_page(p);
+  mk_btn(pr_pw, 12, 34, 62, 40, "<", pwd_back_evt, nullptr);
+  mk_label(pr_pw, &lv_font_montserrat_14, C_MUTED, "PASSWORD", 86, 40);
+  pw_ssid = mk_label(pr_pw, &lv_font_montserrat_18, C_TEXT, "-", 86, 56);
+  lv_obj_set_width(pw_ssid, 370);
+  pw_text = mk_label(pr_pw, &lv_font_montserrat_24, C_MUTED, "password", 20, 96);
+  lv_obj_set_width(pw_text, 440);
+  pw_msg = mk_label(pr_pw, font_mix_14(), C_ACC, "", 20, 126);
+  lv_obj_set_width(pw_msg, 440);
+
+  // 字母键：三行 10/9/7，索引与 key_char() 对齐
+  for (int i = 0; i < 26; i++) {
+    int x, y;
+    if (i < 10)      { x = 12 + i * 46;               y = 144; }
+    else if (i < 19) { x = 35 + (i - 10) * 46;        y = 212; }
+    else             { x = 78 + (i - 19) * 46;        y = 280; }
+    lv_obj_t *b = mk_key(pr_pw, x, y, 42, 64, "a", pwd_char_evt, (void *)(intptr_t)i);
+    pk[i] = lv_obj_get_child(b, 0);
+  }
+  k_shift = mk_key(pr_pw, 12, 280, 62, 64, "Aa", pwd_shift_evt, nullptr);
+  mk_key(pr_pw, 402, 280, 66, 64, "<", pwd_del_evt, nullptr);
+  k_layer = mk_key(pr_pw, 12, 348, 84, 64, "123", pwd_layer_evt, nullptr);
+  lv_obj_t *sp = mk_key(pr_pw, 100, 348, 190, 64, "space", pwd_space_evt, nullptr);
+  lv_obj_set_style_text_font(lv_obj_get_child(sp, 0), &lv_font_montserrat_18, 0);
+  lv_obj_t *ok = mk_key(pr_pw, 294, 348, 174, 64, "OK", pwd_ok_evt, nullptr);
+  lv_obj_set_style_bg_color(ok, lv_color_hex(C_ACC), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(ok, 0), lv_color_hex(0x1A1200), 0);
+
+  show(pr_ap, false);
+  show(pr_pw, false);
+  pwd_relabel();
+
+  // ---- 已配对 ----
+  pr_client = mk_label(p, &lv_font_montserrat_22, C_TEXT, "desktop", 40, 140);
+  lv_obj_set_width(pr_client, 400);
+  lv_obj_set_style_text_align(pr_client, LV_TEXT_ALIGN_CENTER, 0);
+  pr_caption = mk_label(p, font_mix_14(), C_MUTED, "is paired with this screen", 40, 180);
+  lv_obj_set_width(pr_caption, 400);
+  lv_obj_set_style_text_align(pr_caption, LV_TEXT_ALIGN_CENTER, 0);
+  pr_unpair = mk_btn(p, 160, 236, 160, 46, "Unpair", unpair_evt, nullptr);
+  show(pr_client, false);
+  show(pr_caption, false);
+  show(pr_unpair, false);
+
+  return p;
+}
+
+static void ui_pair_show(bool scan, bool key, bool paired) {
+  show(pr_scan, scan);
+  show(pr_key, key);
+  show(pr_client, paired);
+  show(pr_caption, paired);
+  show(pr_unpair, paired);
+  // 从配网里退出来时一并收掉这两页，否则会和扫描页叠在一起
+  if (g_wifi_page) {
+    show(pr_ap, false);
+    show(pr_pw, false);
+    g_wifi_page = 0;
+  }
+}
+
+static void ui_pair_done_cb(bool ok, const char *msg) {
+  if (ok || !k_msg) return;
+  lv_label_set_text(k_msg, (msg && msg[0]) ? msg : "pairing failed");
+  lv_obj_set_style_text_color(k_msg, lv_color_hex(0xEF4444), 0);
+}
+
+// ---------------------------------------------------------------------------
+void ui_init() {
+  scr = lv_scr_act();
+  lv_obj_set_style_bg_color(scr, lv_color_hex(C_BG), 0);
+  lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+  // 未配对时唯一一屏
+  pan_pair = build_pair(scr);
+  show(pan_pair, true);
+  ui_pair_show(true, false, false);
+  net_on_pair_done(ui_pair_done_cb);
+
+  // 已配对后的滑动页
+  tv = lv_tileview_create(scr);
+  lv_obj_set_size(tv, 480, 480);
+  lv_obj_set_pos(tv, 0, 0);
+  lv_obj_set_style_bg_color(tv, lv_color_hex(C_BG), 0);
+  lv_obj_set_style_bg_opa(tv, LV_OPA_COVER, 0);
+  lv_obj_set_scrollbar_mode(tv, LV_SCROLLBAR_MODE_OFF);
+
+  tiles[UI_V_WATER]    = lv_tileview_add_tile(tv, 0, 0, LV_DIR_HOR);
+  tiles[UI_V_POMO]     = lv_tileview_add_tile(tv, 1, 0, LV_DIR_HOR);
+  tiles[UI_V_QUOTA]    = lv_tileview_add_tile(tv, 2, 0, LV_DIR_HOR);
+  tiles[UI_V_TASKS]    = lv_tileview_add_tile(tv, 3, 0, LV_DIR_HOR);
+  tiles[UI_V_DEVICES]  = lv_tileview_add_tile(tv, 4, 0, LV_DIR_HOR);
+  tiles[UI_V_SETTINGS] = lv_tileview_add_tile(tv, 5, 0, LV_DIR_HOR);
+
+  water_load();   // 建页之前先读回杯数，否则第一帧显示 0
+  build_water(tiles[UI_V_WATER]);
+  build_pomo(tiles[UI_V_POMO]);
+  build_quota(tiles[UI_V_QUOTA]);
+  build_sessions(tiles[UI_V_TASKS]);
+  build_devices(tiles[UI_V_DEVICES]);
+  build_settings(tiles[UI_V_SETTINGS]);
+
+  show(tv, false);   // 由 net 的配对状态决定显示哪一屏
+
+  // 详情页挂在 lv_layer_top()：盖在 tileview 上，不占滑动序列，也不影响配对页
+  pan_detail = build_detail();
+  // 时钟页同一层，建在详情之后（后建的画在上面）；两者互斥，detail 开着就不弹
+  pan_clock = build_clock();
+  water_paint();
+
+  // 把 LVGL 堆的余量打出来：这一屏的控件都是开机就建好的（不在滑动时才建），
+  // 所以启动后这个数字就是峰值。低于 8K 就该调 LV_MEM_SIZE 了。
+  lv_mem_monitor_t mon;
+  lv_mem_monitor(&mon);
+  Serial.printf("[lvgl] mem used %u / %u  free %u  biggest %u  frag %u%%\n",
+                (unsigned)(mon.total_size - mon.free_size), (unsigned)mon.total_size,
+                (unsigned)mon.free_size, (unsigned)mon.free_biggest_size,
+                (unsigned)mon.frag_pct);
+}
+
+void ui_go(int view) {
+  if (view == UI_V_PAIR) {
+    show(pan_pair, true);
+    show(tv, false);
+    return;
+  }
+  if (view < 0 || view >= UI_V_COUNT) return;
+  show(pan_pair, false);
+  show(tv, true);
+  lv_obj_set_tile_id(tv, view, 0, LV_ANIM_ON);
+}
+
+int ui_view() {
+  if (!pan_pair || !lv_obj_has_flag(pan_pair, LV_OBJ_FLAG_HIDDEN)) return UI_V_PAIR;
+  lv_obj_t *act = lv_tileview_get_tile_act(tv);
+  for (int i = 0; i < UI_V_COUNT; i++) if (tiles[i] == act) return i;
+  return UI_V_QUOTA;
+}
+
+void ui_on_brightness(ui_bright_cb cb) { g_bright_cb = cb; }
+int  ui_brightness() { return g_bright; }
+
+// ---------------------------------------------------------------------------
+static void apply_single(const Buddy *m) {
+  if (m->total == 0) {
+    // 没有任务不等于掉线：电脑通着、帧也在走，只是这会儿没东西在跑。
+    // OFFLINE 只留给真断线（ui_tick 里 last_rx 超时那条路）。
+    lv_label_set_text(lb_proj, "no tasks");
+    lv_label_set_text(lb_state, "IDLE");
+    lv_obj_set_style_text_color(lb_state, lv_color_hex(state_hex(BS_IDLE)), 0);
+    lv_label_set_text(lb_action, "nothing running");
+    lv_label_set_text(lb_detail, "");
+    lv_label_set_text(lb_model, "");
+    lv_label_set_text(lb_step, "");
+    lv_label_set_text(lb_time, "");
+    return;
+  }
+
+  const Session *s = &m->s[0];
+  uint8_t st = m->agg;
+
+  lv_label_set_text(lb_proj, s->label);
+  lv_label_set_text(lb_state, state_word(st));
+  lv_obj_set_style_text_color(lb_state, lv_color_hex(state_hex(st)), 0);
+  lv_label_set_text(lb_action, s->action);
+  lv_label_set_text(lb_detail, s->detail);
+
+  char b[16];
+  snprintf(b, sizeof(b), "step %u", (unsigned)s->steps);
+  lv_label_set_text(lb_step, b);
+  lv_label_set_text(lb_model, s->model);
+
+  uint32_t e = s->elapsed;
+  snprintf(b, sizeof(b), "%02u:%02u", (unsigned)(e / 60), (unsigned)(e % 60));
+  lv_label_set_text(lb_time, b);
+}
+
+// 按 agent 分组重排：组间顺序固定（DSH / CURSOR / WORKBUDDY / 其它），
+// 组内保持桥接给的顺序——那个顺序已经是"先等你、再在跑、最后是做完的"。
+static void apply_list(const Buddy *m) {
+  int order[BUDDY_MAX_SESSIONS];
+  int n = 0;
+  for (int rank = 0; rank < 4; rank++) {
+    for (int i = 0; i < m->shown && i < BUDDY_MAX_SESSIONS; i++) {
+      if (agent_rank(m->s[i].agent) == rank) order[n++] = i;
+    }
+  }
+
+  int y = 0;        // 列表内的相对 y
+  int slot = 0;     // 复用第几个行对象
+  int gi = 0;       // 第几个分组标题
+  for (int k = 0; k < n; k++) {
+    const Session *s = &m->s[order[k]];
+    bool opens_group = (k == 0) || strcmp(s->agent, m->s[order[k - 1]].agent) != 0;
+    if (opens_group) {
+      int cnt = 1;   // 这组一共几个（标题上要写出来）
+      for (int j = k + 1; j < n; j++)
+        if (!strcmp(m->s[order[j]].agent, s->agent)) cnt++;
+      char hb[28];
+      snprintf(hb, sizeof(hb), "%s · %d", agent_title(s->agent), cnt);
+      lv_label_set_text(grp[gi], hb);
+      lv_obj_set_pos(grp[gi], 2, y);
+      show(grp[gi], true);
+      gi++;
+      y += 20;
+    }
+
+    lv_obj_t *r = row[slot];
+    g_slot_sess[slot] = order[k];
+    lv_obj_set_pos(r, 0, y);
+    show(r, true);
+
+    lv_label_set_text(row_badge_lb[slot], agent_initial(s->agent));
+    lv_obj_set_style_bg_color(row_badge[slot], lv_color_hex(agent_hex(s->agent)), 0);
+    lv_label_set_text(row_name[slot], s->label);
+    lv_label_set_text(row_state[slot], state_word(s->st));
+    lv_obj_set_style_text_color(row_state[slot], lv_color_hex(state_hex(s->st)), 0);
+    lv_label_set_text(row_detail[slot], s->detail);
+
+    y += 48 + 4;
+    slot++;
+  }
+
+  for (int i = slot; i < BUDDY_MAX_SESSIONS; i++) { show(row[i], false); g_slot_sess[i] = -1; }
+  for (int i = gi; i < BUDDY_MAX_SESSIONS; i++) show(grp[i], false);
+}
+
+void ui_apply(const Buddy *m) {
+  if (!m) return;
+
+  g_m = m;
+  hdr_apply(m);
+
+  // USB 串口来的帧也算在线：桥接插着线就能用，不必先配网配对。
+  // 10 秒内没新帧就当作断了（拔线），页面停在原处，胶囊会自己变 OFFLINE。
+  if (ui_view() == UI_V_PAIR && s_serial_at && millis() - s_serial_at < 10000) {
+    ui_go(UI_V_QUOTA);
+    Serial.println("[ui] serial link up -> quota page");
+  }
+
+  detail_apply(m);
+  clock_tick(m);             // 新帧一到，时钟页立刻退掉
+  apply_quota(m);            // 配额页无论当前在哪都要保持正确，切过去才不会看到旧值
+
+  // 任务页的标签也**不管当前在哪一页**都跟着模型走。
+  // 以前这里有一句 `if (ui_view() != UI_V_TASKS) return;`，本意是省点刷新，
+  // 实际后果是：帧在别的页面到达时任务页一个字段都不更新，等你滑到任务页，
+  // 看到的是上一帧（甚至开机默认值）的 OFFline/TASKS —— 用户直接理解成"设备
+  // 掉线了"。标签是隐藏对象，刷新它们不花什么钱，不值得为这点开销牺牲正确性。
+  g_last_agg = m->agg;
+  ring_for(m->agg);
+
+  // 只要有任务就用列表，哪怕只有一个 —— 一行名字 + 状态 + 在干什么，
+  // 比一个大圆环里一个状态词信息多得多。大圆环只留给"当前没有任务"的空态：
+  // 那时环是完整的一圈 IDLE 色，中间写 IDLE，底下一行 nothing running。
+  bool listMode = (m->shown >= 1);
+  show(arc, !listMode);
+  show(lb_detail, !listMode);
+  show(lb_model, !listMode && m->s[0].model[0]);
+  show(lb_step, !listMode);
+  show(lb_time, !listMode);
+  show(list, listMode);
+
+  if (listMode) {
+    apply_list(m);
+    char b[24];
+    snprintf(b, sizeof(b), "%u agent%s", (unsigned)m->shown, m->shown == 1 ? "" : "s");
+    lv_label_set_text(lb_proj, b);
+  } else {
+    apply_single(m);
+  }
+
+  if (m->needs > 0) {
+    char b[24];
+    snprintf(b, sizeof(b), "%u NEED%s YOU", (unsigned)m->needs,
+             m->needs == 1 ? "S" : "");
+    lv_label_set_text(lb_needs, b);
+  } else {
+    lv_label_set_text(lb_needs, "");
+  }
+}
+
+// ---------------------------------------------------------------------------
+static void fmt_ago(uint32_t ms, char *out, size_t n) {
+  if (ms < 1500)       snprintf(out, n, "just now");
+  else if (ms < 60000) snprintf(out, n, "%us ago", (unsigned)(ms / 1000));
+  else                 snprintf(out, n, "%um ago", (unsigned)(ms / 60000));
+}
+
+// 配网页的刷新：热点列表 / 密码页等连接结果
+static void wifi_tick() {
+  if (g_wifi_page == 1) {
+    if (net_wifi_scanning()) {
+      lv_label_set_text(ap_status, "searching the air...");
+      for (int i = 0; i < 6; i++) show(ap_row[i], false);
+      return;
+    }
+    int n = net_wifi_ap_count();
+    if (n == 0) {
+      // "扫不到"和"扫失败了"是两件事，给的话要不一样，否则用户一直按 Scan again 也没用
+      if (net_wifi_scan_failed()) {
+        lv_label_set_text(ap_status, "scan failed - tap Scan again");
+      } else {
+        lv_label_set_text(ap_status, "no 2.4GHz network - 5GHz won't work here");
+      }
+      for (int i = 0; i < 6; i++) show(ap_row[i], false);
+      return;
+    }
+    char b[64];
+    snprintf(b, sizeof(b), "%d network%s - tap yours", n, n == 1 ? "" : "s");
+    lv_label_set_text(ap_status, b);
+
+    for (int i = 0; i < 6; i++) {
+      WifiAp ap;
+      bool on = net_wifi_ap_get(i, &ap);
+      show(ap_row[i], on);
+      if (!on) continue;
+      lv_label_set_text(ap_name[i], ap.ssid);
+      char meta[48];
+      snprintf(meta, sizeof(meta), "%s  %d dBm%s", ap.open ? "open" : "locked",
+               (int)ap.rssi, ap.saved ? "  saved" : "");
+      lv_label_set_text(ap_meta[i], meta);
+    }
+    return;
+  }
+
+  if (g_wifi_page == 2) {
+    int st = net_wifi_stage();
+    if (st == 2) {
+      lv_label_set_text(pw_msg, "connected");
+      wifi_show(0);            // 回扫描页，接着找电脑
+      net_scan_start();
+    } else if (st == 3) {
+      lv_label_set_text(pw_msg, "no luck - wrong password?");
+      lv_obj_set_style_text_color(pw_msg, lv_color_hex(0xEF4444), 0);
+      net_wifi_stage_reset();
+    }
+  }
+}
+
+void ui_tick(const Buddy *m) {
+  if (!m) return;
+  g_m = m;
+  const NetInfo *ni = net_info();
+
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  bool slow = (now - last > 400);
+  if (slow) last = now;
+
+  // 胶囊要看"距离上一帧多久"，所以不跟着帧走，自己每 tick 更新
+  if (slow) hdr_apply(m);
+  if (slow) clock_tick(m);
+  pomo_tick();   // 自己的计时器：每 tick 比一次 millis，不碰网络
+  water_tick();  // 同上；两者都只在 Slow 之外也要跑（到点要准）
+
+  int view = ui_view();
+
+  // ---- 配对页 ----
+  if (view == UI_V_PAIR) {
+    bool paired = ni->paired;
+
+    if (paired) {
+      ui_pair_show(false, false, true);
+      lv_label_set_text(pr_client, ni->client[0] ? ni->client : "desktop");
+      return;
+    }
+
+    // 配网流程自己管这几页，别被下面的"扫描页"状态刷走
+    if (g_wifi_page) {
+      if (slow) wifi_tick();
+      return;
+    }
+
+    // WiFi 一起来就自动扫一次，用户不用先点 Scan
+    static bool kicked = false;
+    if (!kicked && (ni->sta || ni->ap)) {
+      kicked = true;
+      net_scan_start();
+      ui_pair_show(true, false, false);
+    }
+
+    if (slow) {
+      // 没上网时把配网入口亮出来：这一屏只有它能救场
+      show(wifi_btn, !ni->sta);
+
+      if (net_scanning()) {
+        lv_label_set_text(sc_status, "scanning the local network...");
+        show(sc_empty, false);
+        for (int i = 0; i < NET_MAX_HOSTS; i++) show(sc_row[i], false);
+      } else {
+        int n = net_host_count();
+        char b[48];
+        if (n == 0) {
+          lv_label_set_text(sc_status, ni->sta ? "no computer found" : "not on wifi yet");
+          show(sc_empty, ni->sta);
+        } else {
+          snprintf(b, sizeof(b), "%d computer%s found - tap one", n, n == 1 ? "" : "s");
+          lv_label_set_text(sc_status, b);
+          show(sc_empty, false);
+        }
+
+        PcHost h;
+        for (int i = 0; i < NET_MAX_HOSTS; i++) {
+          bool on = net_host_get(i, &h);
+          show(sc_row[i], on);
+          if (!on) continue;
+          char name[NET_HOST_NAME];
+          snprintf(name, sizeof(name), "%s", h.name);
+          lv_label_set_text(sc_name[i], name);
+          snprintf(b, sizeof(b), "%s", h.ip);
+          lv_label_set_text(sc_ip[i], b);
+        }
+      }
+    }
+    return;
+  }
+
+  // ---- Quota ----（数据 60 秒才变一次，400ms 的节奏已经足够）
+  if (view == UI_V_QUOTA && slow) apply_quota(m);
+
+  // ---- Tasks ----
+  if (view == UI_V_TASKS) {
+    bool linked = (now - m->last_rx) < 3500;
+
+    if (!linked) {
+      lv_label_set_text(lb_state, "OFFLINE");
+      lv_obj_set_style_text_color(lb_state, lv_color_hex(C_MUTED), 0);
+      // 记下来，别每个 tick 都重画一遍圆环
+      if (g_last_agg != BS_OFF) { ring_for(BS_OFF); g_last_agg = BS_OFF; }
+    } else if (g_last_agg != m->agg || slow) {
+      ui_apply(m);
+    }
+  }
+
+  // ---- Devices ----
+  if (view == UI_V_DEVICES && slow) {
+    char b[64];
+    lv_label_set_text(dv_val[DV_WIFI],
+        ni->sta ? ni->ssid : (ni->ap ? ni->ap_ssid : "disconnected"));
+    lv_label_set_text(dv_val[DV_IP], ni->ip[0] ? ni->ip : "-");
+
+    if (ni->sta && ni->rssi) snprintf(b, sizeof(b), "%d dBm", (int)ni->rssi);
+    else                     snprintf(b, sizeof(b), "%s", "-");
+    lv_label_set_text(dv_val[DV_RSSI], b);
+
+    if (ni->batt == 255)     snprintf(b, sizeof(b), "%s", "-");
+    else if (ni->charging)   snprintf(b, sizeof(b), "%u%% charging", (unsigned)ni->batt);
+    else                     snprintf(b, sizeof(b), "%u%%", (unsigned)ni->batt);
+    lv_label_set_text(dv_val[DV_BATT], b);
+
+    lv_label_set_text(dv_val[DV_CLIENT],
+        ni->paired ? (ni->client[0] ? ni->client : "desktop") : "none");
+
+    if (ni->pushes == 0) fmt_ago(0xFFFFFFFF, b, sizeof(b));
+    else                 fmt_ago(now - ni->last_push, b, sizeof(b));
+    lv_label_set_text(dv_val[DV_PUSH], ni->pushes ? b : "none");
+  }
+
+  // ---- Settings ----
+  if (view == UI_V_SETTINGS && slow) {
+    char b[8];
+    snprintf(b, sizeof(b), "%d", g_bright * 100 / 255);
+    lv_label_set_text(st_pct, b);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 调试：控件树 dump（串口发 "#dump" 触发）
+//
+// 这块屏是 QSPI 只写、没有回读通道，板子上也没有摄像头，"截图"在硬件上不成立
+// （lv_snapshot 要一张 480x480x2 = 460KB 的缓冲，比整个空闲堆还大）。所以换成
+// 把控件树连几何一起打出来：重叠、越界、字号太小都能从坐标里算出来。
+// ---------------------------------------------------------------------------
+static const char *class_tag(lv_obj_t *o) {
+  if (lv_obj_check_type(o, &lv_label_class))    return "label";
+  if (lv_obj_check_type(o, &lv_img_class))      return "img";
+  if (lv_obj_check_type(o, &lv_btn_class))      return "btn";
+  if (lv_obj_check_type(o, &lv_slider_class))   return "slider";
+  if (lv_obj_check_type(o, &lv_arc_class))      return "arc";
+  if (lv_obj_check_type(o, &lv_line_class))     return "line";
+  if (lv_obj_check_type(o, &lv_bar_class))      return "bar";
+  if (lv_obj_check_type(o, &lv_chart_class))    return "chart";
+  if (lv_obj_check_type(o, &lv_tileview_class)) return "tileview";
+  return "obj";
+}
+
+// 字模里没有的字符，LVGL 8.4 会退到 lv_font_placeholder 画一个空心方块
+// （LV_USE_FONT_PLACEHOLDER），屏上就是一个空框。这种缺字不报错、也不进
+// 任何日志，只能靠肉眼在 480×480 上找 —— 所以 dump 时顺便把缺的字列出来。
+static uint32_t u8_next(const char *s, int *i) {
+  const unsigned char *p = (const unsigned char *)s + *i;
+  uint32_t c = *p;
+  if (c < 0x80) { *i += 1; return c; }
+  int n;
+  uint32_t v;
+  if ((c & 0xE0) == 0xC0)      { n = 1; v = c & 0x1F; }
+  else if ((c & 0xF0) == 0xE0) { n = 2; v = c & 0x0F; }
+  else if ((c & 0xF8) == 0xF0) { n = 3; v = c & 0x07; }
+  else { *i += 1; return 0xFFFD; }
+  for (int k = 0; k < n; k++) {
+    unsigned char cc = p[1 + k];
+    if (cc == 0 || (cc & 0xC0) != 0x80) { *i += 1; return 0xFFFD; }
+    v = (v << 6) | (cc & 0x3F);
+  }
+  *i += n + 1;
+  return v;
+}
+
+static void dump_glyph_gaps(lv_obj_t *o) {
+  const lv_font_t *f = lv_obj_get_style_text_font(o, LV_PART_MAIN);
+  if (!f) f = LV_FONT_DEFAULT;
+  const char *t = lv_label_get_text(o);
+  if (!t || !t[0]) return;
+  int i = 0;
+  while (t[i]) {
+    uint32_t cp = u8_next(t, &i);
+    if (cp < 0x20 || cp == 0x7F || cp == 0xFFFD) continue;
+    lv_font_glyph_dsc_t d;
+    lv_memset_00(&d, sizeof(d));
+    bool ok = lv_font_get_glyph_dsc(f, &d, cp, 0);
+    if (!ok || d.is_placeholder)
+      Serial.printf("! miss U+%04X in \"%s\"\n", (unsigned)cp, t);
+  }
+}
+
+static void dump_one(lv_obj_t *o, int depth) {
+  if (!o || depth > 12) return;
+  lv_area_t a;
+  lv_obj_get_coords(o, &a);
+
+  char txt[56];
+  txt[0] = 0;
+  if (lv_obj_check_type(o, &lv_label_class)) {
+    const char *t = lv_label_get_text(o);
+    int k = 0;
+    for (const char *s = t ? t : ""; *s && k < 44; s++) {
+      unsigned char c = (unsigned char)*s;
+      if (c == '\n')      txt[k++] = '/';
+      else if (c == '"')  txt[k++] = '\'';
+      else if (c >= 0x20) txt[k++] = (char)c;
+    }
+    txt[k] = 0;
+  }
+
+  char line[72];
+  snprintf(line, sizeof(line), "%s %s %d,%d %dx%d",
+           lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) ? "H" : "-",
+           class_tag(o),
+           (int)a.x1, (int)a.y1,
+           (int)lv_area_get_width(&a), (int)lv_area_get_height(&a));
+  if (txt[0]) Serial.printf("%*s%s \"%s\"\n", depth * 2, "", line, txt);
+  else        Serial.printf("%*s%s\n", depth * 2, "", line);
+
+  if (lv_obj_check_type(o, &lv_label_class)) dump_glyph_gaps(o);
+
+  uint32_t n = lv_obj_get_child_cnt(o);
+  for (uint32_t i = 0; i < n; i++) dump_one(lv_obj_get_child(o, i), depth + 1);
+}
+
+void ui_debug_dump() {
+  Serial.printf("#dump view=%d\n", ui_view());
+  // 为什么把模型快照也印出来：串口 printf 在 CDC 缓冲满时会丢行，光靠日志
+  // 判断"到底走没走到那个分支"不可靠；dump 是一次性抓的，塞在这里跑不掉。
+  if (g_m) {
+    Serial.printf("#st total=%u shown=%u agg=%u needs=%u\n",
+                  (unsigned)g_m->total, (unsigned)g_m->shown,
+                  (unsigned)g_m->agg, (unsigned)g_m->needs);
+  }
+  dump_one(lv_scr_act(), 0);
+  lv_obj_t *top = lv_layer_top();
+  if (top && lv_obj_get_child_cnt(top) > 0) {
+    Serial.println("#layer_top");
+    dump_one(top, 1);
+  }
+  Serial.println("#end");
+}

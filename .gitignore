@@ -1,0 +1,46 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- PlatformIO ----
+# .pio 里是 632MB 的框架、工具链和编译产物，一律不进仓库：
+# 换机器时由 platformio.ini 重新拉取（坑见 docs/setup.md §4）
+firmware/.pio/
+.pio/
+.pio-core-c3/
+firmware/.pio-core-c3/
+
+# ---- 生成物：中文字模 ----
+# firmware/src/fonts/*.c 由 firmware/tools/gen_cjk_font.py 从 Windows 系统字体
+# （Deng.ttf / msyh.ttc / simhei.ttf）生成，共约 15.6MB，且字模版权随系统字体，
+# 因此不入库。首次构建前先跑 firmware/gen_fonts.cmd。
+firmware/src/fonts/*.c
+
+# ---- 打包产物 ----
+bridge/build/
+bridge/dist/
+*.spec.bak
+build/
+dist/
+*.pkg
+
+# ---- 本机调试产物（不入库）----
+# docs/shot_*.png 是改版前（5 页、240 画布）的旧截图，已经和现在的界面对不上；
+# 现在 README 用的是 docs/screens/ 里那一套。
+docs/shot_*.png
+.shot/
+.testenv/
+debug.log
+_pkg*.log
+bridge/_*.log
+bridge/_mock_code.txt
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.swp
