@@ -1,0 +1,135 @@
+#pragma once
+#include <stdint.h>
+#include <string.h>
+
+// 屏上一屏最多放 4 个会话，多出来的折成 "+N"
+#define BUDDY_MAX_SESSIONS 4
+// 长度按 UTF-8 字节算：一个汉字 3 字节，桥接侧按字符截断（标签 20 字、详情 40 字），
+// 所以缓冲要给到 3 倍，否则中文标题会被从中间劈开。
+#define BUDDY_LABEL_LEN  64
+#define BUDDY_ACTION_LEN 16
+#define BUDDY_DETAIL_LEN 128
+#define BUDDY_MODEL_LEN  40
+// 详情页的正文：wire 的 st 帧只带 40 字符（列表够用），点开某条会话才回一帧
+// dt，带完整原文。180 字节 ≈ 60 个汉字，够放下一条命令或一句提示。
+#define BUDDY_DETAIL_TEXT 180
+// 会话 id：桥接只发前 8 位（够区分一屏 4 条），这里留一点余量
+#define BUDDY_SID_LEN 12
+
+// 配额卡：一屏放 4 家（cursor / workbuddy / dsh / 备用）
+#define BUDDY_MAX_QUOTA 4
+#define BUDDY_QNAME_LEN 14
+#define BUDDY_QVAL_LEN  20
+#define BUDDY_QSUB_LEN  28
+
+// 走势线样本：每 15 秒记一个点，留 40 个 = 最近 10 分钟。
+// 与 bridge/quota.py 的 HIST_N/HIST_SEC、virtual_screen.html 的 Q_HIST 必须是同一个数，
+// 否则网页预览上的线和真机对不上。
+#define BUDDY_HIST_N    40
+#define BUDDY_HIST_MS   15000UL
+
+// 电脑安静多久之后整屏换成时钟页；点一下可以先看回列表，这么久之后自己再出现。
+#define BUDDY_CLOCK_MS  120000UL
+#define BUDDY_SNOOZE_MS 60000UL
+
+// 状态枚举必须与 bridge 的 S_* / 虚拟屏的 C 表一致
+enum BState : uint8_t {
+  BS_OFF = 0,
+  BS_IDLE,
+  BS_THINK,
+  BS_WORK,
+  BS_WAIT,
+  BS_DONE,
+  BS_ERR,
+};
+
+struct Session {
+  char     sid[BUDDY_SID_LEN];   // 桥接分配的短 id，点开详情时用它说明"看哪一条"
+  char     agent[4];             // 哪家 agent：ds / cu / wb（列表按它分组）
+  char     label[BUDDY_LABEL_LEN];
+  char     action[BUDDY_ACTION_LEN];
+  char     detail[BUDDY_DETAIL_LEN];
+  char     model[BUDDY_MODEL_LEN];
+  uint8_t  st;
+  uint16_t steps;
+  uint32_t elapsed;   // 秒
+};
+
+// 一条配额：pct < 0 表示"没有分母"（余额型），进度条留空
+struct Quota {
+  char     name[BUDDY_QNAME_LEN];
+  char     value[BUDDY_QVAL_LEN];
+  char     sub[BUDDY_QSUB_LEN];
+  int8_t   pct;
+};
+
+struct Buddy {
+  Session  s[BUDDY_MAX_SESSIONS];
+  uint8_t  total;     // 实际会话数（可能大于显示数）
+  uint8_t  shown;     // 实际填进数组的数量
+  uint8_t  needs;     // 处于 wait 的会话数
+  uint8_t  errs;
+  uint8_t  agg;       // 聚合状态
+  uint32_t seq;
+  uint32_t last_rx;   // millis()
+
+  Quota    q[BUDDY_MAX_QUOTA];
+  uint8_t  qn;        // 实际配额条数（0 = 桥接还没采到）
+
+  // 走势线：每个样本存四家的 pct，-1 表示当时没采到（或没有分母）。
+  // 40×4 = 160 字节，比一条图表的开销小得多，所以放模型里而不是另开缓存。
+  int8_t   hist[BUDDY_MAX_QUOTA][BUDDY_HIST_N];
+  uint8_t  hist_n;    // 已有样本数
+  uint32_t hist_at;   // 上次打点 millis()
+
+  // 详情页：只在用户点开某条会话时才有内容（电脑回一帧 dt）。
+  // d_seq 每收到一帧 dt 就 +1，界面靠它判断"又点了一次"——关掉之后同一条会话
+  // 还能再点开，否则 sid 没变就永远不会重新弹出来。
+  bool     d_on;
+  uint16_t d_seq;
+  char     d_sid[BUDDY_SID_LEN];
+  char     d_label[BUDDY_LABEL_LEN];
+  char     d_action[BUDDY_ACTION_LEN];
+  char     d_status[12];
+  char     d_text[BUDDY_DETAIL_TEXT];
+  char     d_model[BUDDY_MODEL_LEN];
+  char     d_note[BUDDY_DETAIL_LEN];
+  uint16_t d_step;
+  uint32_t d_elapsed;
+};
+
+inline uint8_t state_from(const char *v) {
+  if (!v) return BS_OFF;
+  if (!strcmp(v, "idle"))  return BS_IDLE;
+  if (!strcmp(v, "think")) return BS_THINK;
+  if (!strcmp(v, "work"))  return BS_WORK;
+  if (!strcmp(v, "wait"))  return BS_WAIT;
+  if (!strcmp(v, "done"))  return BS_DONE;
+  if (!strcmp(v, "err"))   return BS_ERR;
+  return BS_OFF;
+}
+
+inline const char *state_word(uint8_t st) {
+  switch (st) {
+    case BS_IDLE:  return "IDLE";
+    case BS_THINK: return "THINKING";
+    case BS_WORK:  return "WORKING";
+    case BS_WAIT:  return "NEEDS YOU";
+    case BS_DONE:  return "DONE";
+    case BS_ERR:   return "ERROR";
+    default:       return "OFFLINE";
+  }
+}
+
+// 与设计文档同一套色值：idle 蓝 / think 紫 / work 青 / wait 琥珀 / done 绿 / err 红 / off 灰
+inline uint32_t state_hex(uint8_t st) {
+  switch (st) {
+    case BS_IDLE:  return 0x3B82F6;
+    case BS_THINK: return 0xA855F7;
+    case BS_WORK:  return 0x22D3EE;
+    case BS_WAIT:  return 0xF59E0B;
+    case BS_DONE:  return 0x22C55E;
+    case BS_ERR:   return 0xEF4444;
+    default:       return 0x6B7280;
+  }
+}

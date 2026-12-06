@@ -1,0 +1,1225 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AgentDeck</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; min-height: 100%; background: #0a0a0c; color: #9aa0a6;
+    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .app { display: flex; align-items: flex-start; gap: 30px; flex-wrap: wrap; }
+  .bezel {
+    padding: 14px; border-radius: 46px; background: #17181c;
+    box-shadow: 0 0 0 1px #2a2c33, 0 24px 60px -12px #000;
+    position: relative;
+  }
+  #screen { width: 480px; height: 480px; border-radius: 34px; display: block; background: #000; }
+  .bezel::after {
+    content: ""; position: absolute; inset: 8px; border-radius: 40px;
+    border: 1px solid rgba(255,255,255,.05); pointer-events: none;
+  }
+  .side { width: 356px; font-size: 13px; line-height: 1.65; }
+  .side header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .side h1 { font-size: 14px; margin: 0; color: #e6e8eb; letter-spacing: .05em; font-weight: 500; }
+  .nav { display: flex; gap: 4px; background: #121317; border: 1px solid #23252b; border-radius: 9px; padding: 3px; }
+  .nav button {
+    font: inherit; font-size: 12px; color: #7d838a; background: transparent; border: 0;
+    padding: 4px 11px; border-radius: 6px; cursor: pointer;
+  }
+  .nav button.on { background: #24262c; color: #e6e8eb; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #22c55e; margin-right: 7px; vertical-align: 1px; }
+  .dot.off { background: #ef4444; }
+  .hint { color: #6b7075; font-size: 11.5px; margin-bottom: 14px; }
+  .kv { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px dashed #23252b; padding: 5px 0; }
+  .kv b { color: #e6e8eb; font-weight: 500; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .swatches { display: flex; gap: 4px; margin-top: 14px; flex-wrap: wrap; }
+  .sw { font-size: 10.5px; color: #8b9198; display: flex; align-items: center; gap: 4px; margin-right: 8px; }
+  .sw i { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
+
+  .step { margin-bottom: 16px; }
+  .step label { display: block; font-size: 11.5px; color: #8b9198; margin-bottom: 6px; }
+  .inline { display: flex; gap: 8px; }
+  input {
+    flex: 1; min-width: 0; font: inherit; font-size: 12.5px; color: #e6e8eb;
+    background: #101114; border: 1px solid #2a2c33; border-radius: 8px; padding: 8px 10px;
+  }
+  input:focus { outline: none; border-color: #3b82f6; }
+  input.big { font-family: Consolas, monospace; font-size: 19px; letter-spacing: .12em; text-align: center; }
+  button.act {
+    font: inherit; font-size: 12px; color: #e6e8eb; background: #24262c;
+    border: 1px solid #33363d; border-radius: 8px; padding: 8px 14px; cursor: pointer; white-space: nowrap;
+  }
+  button.act:hover { background: #2c2f36; }
+  button.act:disabled { opacity: .45; cursor: default; }
+  .msg { font-size: 11.5px; margin: 7px 0 0; min-height: 17px; color: #8b9198; }
+  .msg.err { color: #f87171; }
+  .msg.ok { color: #4ade80; }
+
+  .devices { margin-top: 20px; border-top: 1px solid #23252b; padding-top: 14px; }
+
+  .codebox {
+    background: #101114; border: 1px solid #23252b; border-radius: 12px;
+    padding: 14px 16px 12px; text-align: center;
+  }
+  .codebox .kl { font-size: 11px; color: #6b7075; letter-spacing: .08em; }
+  .codebox .cv {
+    font-family: Consolas, monospace; font-size: 34px; letter-spacing: .16em;
+    color: #f5f5f5; margin: 6px 0 4px; text-indent: .16em;
+  }
+  .codebox .ks {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    font-size: 11px; color: #6b7075;
+  }
+  .codebox .kn { font-size: 11px; color: #f59e0b; min-height: 15px; margin-top: 6px; }
+  button.act.sm { font-size: 11px; padding: 3px 9px; }
+  .devices h2 { font-size: 11.5px; color: #6b7075; margin: 0 0 10px; font-weight: 400; letter-spacing: .05em; }
+  .dev {
+    display: flex; align-items: center; gap: 10px; background: #101114;
+    border: 1px solid #23252b; border-radius: 9px; padding: 9px 11px; margin-bottom: 8px;
+  }
+  .dev .info { flex: 1; min-width: 0; }
+  .dev .n { color: #e6e8eb; font-size: 12.5px; }
+  .dev .ip { color: #e6e8eb; font-size: 13px; font-family: Consolas, monospace; margin-top: 2px; }
+  .dev .s { color: #6b7075; font-size: 10.5px; font-family: Consolas, monospace; }
+  .dev button { font: inherit; font-size: 11px; color: #9aa0a6; background: transparent;
+                border: 1px solid #2f3238; border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  .dev button:hover { color: #f87171; border-color: #6b3134; }
+  .empty { color: #55595f; font-size: 11.5px; padding: 6px 0; }
+
+  /* 本机桥接地址：一眼看到"服务在哪"，不用去翻终端 */
+  .bridge {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    background: #101114; border: 1px solid #23252b; border-radius: 9px;
+    padding: 8px 11px; margin-bottom: 12px;
+  }
+  .bridge .k { font-size: 11px; color: #6b7075; }
+  .bridge .u { font-family: Consolas, monospace; font-size: 12.5px; color: #e6e8eb; }
+  .bridge .st { font-size: 11px; white-space: nowrap; }
+  .bridge .st.ok { color: #4ade80; }
+  .bridge .st.off { color: #f87171; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="bezel"><canvas id="screen" width="480" height="480"></canvas></div>
+
+  <div class="side">
+    <header>
+      <h1><span class="dot" id="dot"></span>AgentDeck</h1>
+      <div class="nav">
+        <button class="on" data-tab="screen">Screen</button>
+        <button data-tab="pair">Devices</button>
+      </div>
+    </header>
+
+    <section id="tab-screen">
+      <div class="hint">1:1 预览：480×480，与 AMOLED 屏同像素</div>
+      <div class="kv"><span>当前页</span><b id="v-page">Quota</b></div>
+      <div class="kv"><span>配对状态</span><b id="v-paired">已配对</b></div>
+      <div class="kv"><span>聚合状态</span><b id="v-agg">off</b></div>
+      <div class="kv"><span>会话数</span><b id="v-total">0</b></div>
+      <div class="kv"><span>待确认</span><b id="v-needs">0</b></div>
+      <div class="kv"><span>USB 串口</span><b id="v-usb">-</b></div>
+      <div class="kv"><span>WiFi 设备</span><b id="v-wifi">0</b></div>
+      <div class="inline" style="margin-top:12px">
+        <button class="act" id="v-toggle">模拟未配对</button>
+        <button class="act" id="v-next">下一页 ›</button>
+      </div>
+      <div class="hint" style="margin-top:8px">在屏幕上横向拖动，或用 ← → 键切页</div>
+      <div class="swatches">
+        <span class="sw"><i style="background:#3b82f6"></i>idle</span>
+        <span class="sw"><i style="background:#a855f7"></i>think</span>
+        <span class="sw"><i style="background:#22d3ee"></i>work</span>
+        <span class="sw"><i style="background:#f59e0b"></i>wait</span>
+        <span class="sw"><i style="background:#22c55e"></i>done</span>
+        <span class="sw"><i style="background:#ef4444"></i>err</span>
+      </div>
+    </section>
+
+    <section id="tab-pair" hidden>
+      <div class="bridge">
+        <div>
+          <div class="k">桥接服务</div>
+          <div class="u" id="l-url">127.0.0.1:8788</div>
+        </div>
+        <div class="st ok" id="l-st">运行中</div>
+      </div>
+
+      <div class="hint">屏幕是申请方：它在局域网里找到这台电脑，然后把这里的 6 位码输进去。</div>
+
+      <div class="codebox">
+        <div class="kl">配对码</div>
+        <div class="cv" id="c-code">000-000</div>
+        <div class="ks"><span id="c-left">5:00 后轮换</span><button class="act sm" id="c-rotate">换一个</button></div>
+        <div class="kn" id="c-note"></div>
+      </div>
+
+      <div class="devices">
+        <h2>已配对</h2>
+        <div id="p-list"><div class="empty">还没有配对任何设备</div></div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+const C = { off:'#6b7280', idle:'#3b82f6', think:'#a855f7', work:'#22d3ee', wait:'#f59e0b', done:'#22c55e', err:'#ef4444', stale:'#4b5563' };
+const WORD = { off:'OFFLINE', idle:'Idle', think:'Thinking', work:'Working', wait:'Needs you', done:'Done', err:'Error', stale:'Stale' };
+const M = '"DejaVu Sans Mono", Consolas, monospace';
+const cv = document.getElementById('screen');
+const g = cv.getContext('2d');
+let st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] } };
+let lastOk = 0;      // 上一次成功拿到 /state 的时刻：胶囊的 LIVE/STALE/OFFLINE 只看它
+let t0 = performance.now();
+
+// 设备形态：未配对时只有配对页；配对后左右滑动四页
+// 0 QUOTA / 1 TASKS / 2 DEVICES / 3 SETTINGS
+let ui = {
+  page: 0, paired: true,
+  // 配对：设备是申请方。scan 找电脑，key 输电脑上显示的 6 位码。
+  pairMode: 'scan', scanning: true, hosts: [], sel: -1, code: '', pairMsg: '',
+  ap: false,
+  ip: '192.168.1.42',
+  ssid: 'home-5g', rssi: '-52 dBm',
+  batt: '82%', client: 'DESKTOP-8KQ',
+  bright: 180,
+};
+
+// 方便直接看某一屏：?unpaired=1  或  ?page=1
+let presetPair = false;
+{
+  const q = new URLSearchParams(location.search);
+  if (q.get('unpaired') === '1') {
+    ui.paired = false;
+    ui.scanning = false;
+    ui.hosts = [{ name: 'DESKTOP-8KQ', ip: '192.168.5.6' }];
+    presetPair = true;
+  }
+  if (q.get('pair') === 'key') {
+    ui.paired = false;
+    ui.scanning = false;
+    ui.hosts = [{ name: 'DESKTOP-8KQ', ip: '192.168.5.6' }];
+    ui.sel = 0;
+    ui.pairMode = 'key';
+    ui.code = '757';
+    presetPair = true;
+  }
+  if (q.get('page') !== null) ui.page = Math.max(0, Math.min(5, parseInt(q.get('page'), 10) || 0));
+}
+
+function font(size, weight) { g.font = (weight||600) + ' ' + size + 'px ' + M; }
+function txt(s, x, y, size, color, align, weight) {
+  font(size, weight); g.fillStyle = color; g.textAlign = align || 'left'; g.fillText(s, x, y);
+}
+function ell(s, maxPx, size) {
+  font(size); if (g.measureText(s).width <= maxPx) return s;
+  let o = s; while (o.length > 1 && g.measureText(o + '…').width > maxPx) o = o.slice(0, -1);
+  return o + '…';
+}
+function mmss(sec) {
+  const m = Math.floor(sec/60), s = Math.floor(sec%60);
+  return m + ':' + String(s).padStart(2,'0');
+}
+
+// ---- 已配对页的公共顶栏（480 原生坐标，和固件 mk_head 同数）----
+function drawHead(pill, pillCol) {
+  stxt('AgentDeck', QX, 44, 20, '#F5F5F5', 'left', 600);
+  g.strokeStyle = hexA(pillCol, .65); g.lineWidth = 1;
+  rrect(QR - 66 + .5, 25.5, 65, 21, 10.5); g.stroke();
+  stxt(pill, QR - 33, 40, 10, pillCol, 'center', 600);
+  g.fillStyle = 'rgba(255,255,255,.06)';
+  g.fillRect(QX, 62, QW, 1);
+}
+
+// 胶囊说的是"电脑还连着没有"，跟有没有任务无关：
+// 一次 /state 都没拉通才是 OFFLINE，能拉到就是 LIVE（跟真机顶栏同一个判据）。
+function linkPill() {
+  const age = Date.now() - (lastOk || 0);
+  if (lastOk && age < 5000)  return ['LIVE', '#22C55E'];
+  if (lastOk && age < 60000) return ['STALE', '#F59E0B'];
+  return ['OFFLINE', '#4B5563'];
+}
+
+// 列表里的副标题固定按 40 字符裁 —— 固件在 wire() 里也是这么裁的（真机那一格放不下），
+// /state 给的 d 现在是为详情页保留的全文，列表这边得自己收窄，两边才不会看起来不一样。
+function listDetail(d) { return String(d || '').slice(0, 40); }
+
+function drawSingle() {
+  // 一条任务都没有：电脑是通的，只是这会儿没东西在跑 —— 别画成 OFFLINE
+  const s = st.sessions[0] || { s:'idle', label:'no tasks', a:'nothing running', d:'', m:'', n:0, e:0 };
+  const col = C[s.s] || C.off;
+  const cx = 240, cy = 240, R = 141;      // 296 外框、线宽 14 → 中线半径 141
+
+  g.lineWidth = 14; g.strokeStyle = 'rgba(255,255,255,.07)';
+  g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.stroke();
+
+  if (s.s === 'done' || s.s === 'err') {
+    g.strokeStyle = col; g.beginPath(); g.arc(cx, cy, R, -Math.PI/2, Math.PI*1.5); g.stroke();
+    g.lineWidth = 16; g.strokeStyle = col; g.beginPath();
+    if (s.s === 'done') { g.moveTo(cx-34, cy-6); g.lineTo(cx-11, cy+20); g.lineTo(cx+36, cy-32); }
+    else { g.moveTo(cx-27,cy-27); g.lineTo(cx+27,cy+27); g.moveTo(cx+27,cy-27); g.lineTo(cx-27,cy+27); }
+    g.stroke(); g.lineWidth = 14;
+  } else if (s.s === 'idle' || s.s === 'off') {
+    g.strokeStyle = col + '88'; g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.stroke();
+  } else {
+    const spin = (performance.now() - t0) / (s.s === 'think' ? 620 : 1100);
+    const span = s.s === 'think' ? 1.5 : 1.9;
+    g.strokeStyle = col; g.lineCap = 'round';
+    g.beginPath(); g.arc(cx, cy, R, spin, spin + span); g.stroke();
+    g.lineCap = 'butt';
+    const pulse = 7 + Math.sin(performance.now()/220) * 3;
+    g.fillStyle = col; g.beginPath(); g.arc(cx, cy, pulse, 0, 7); g.fill();
+  }
+
+  stxt(WORD[s.s] || '-', cx, cy + 8, 28, col, 'center', 600);
+  if (s.a) stxt(sEll(s.a, 240, 16), cx, cy + 34, 16, 'rgba(255,255,255,.72)', 'center');
+
+  if (s.d) stxt(sEll(listDetail(s.d), 400, 12), 240, 406, 12, '#6B7280', 'center');
+  stxt(s.m || '-', 34, 436, 12, '#6B7280');
+  stxt('step ' + (s.n||0), 240, 436, 12, '#6B7280', 'center');
+  stxt(mmss(s.e||0), 446, 436, 12, '#9CA3AF', 'right');
+}
+
+function drawList() {
+  st.sessions.slice(0, 4).forEach((s, i) => {
+    const y = 92 + i * 82;
+    const col = C[s.s] || C.off;
+    g.fillStyle = '#0E0E0E';
+    rrect(34, y, 412, 72, 14); g.fill();
+    g.fillStyle = col; rrect(48, y + 15, 6, 42, 3); g.fill();
+    stxt(sEll(s.label, 300, 20, 600), 68, y + 24, 20, '#F5F5F5', 'left', 600);
+    stxt(sEll((s.a || '') + (s.d ? ': ' + listDetail(s.d) : ''), 340, 12), 68, y + 56, 12,
+         '#6B7280');
+    stxt(WORD[s.s] || '', 430, y + 26, 12, col, 'right');
+  });
+}
+
+function dots(n, idx) {
+  const gap = 13, cx = 240;
+  for (let i = 0; i < n; i++) {
+    g.fillStyle = i === idx ? 'rgba(255,255,255,.9)' : 'rgba(255,255,255,.16)';
+    g.beginPath(); g.arc(cx + (i - (n-1)/2) * gap, 451, 3.5, 0, 7); g.fill();
+  }
+}
+
+// ---- 配对页：设备是申请方（找电脑 → 输码）----
+// 这一页仍用 240 单位画完放大 2 倍：它是流程页不是数据页，字号少、放大也不难看。
+function pageHead(title, sub) {
+  txt(title, 17, 16, 9, 'rgba(255,255,255,.34)');
+  txt(sub, 17, 28, 12, 'rgba(255,255,255,.72)');
+}
+
+const KEYS = ['1','2','3','4','5','6','7','8','9','<','0','OK'];
+function keyRect(i) {
+  const col = i % 3, row = Math.floor(i / 3);
+  return { x: 23 + col * 67, y: 76 + row * 34, w: 62, h: 30 };
+}
+
+function scanCardRect(i) {
+  return { x: 17, y: 62 + i * 50, w: 206, h: 44 };
+}
+
+function drawScan() {
+  pageHead('PAIR', 'find your computer');
+
+  // Rescan 放在页脚：和标题挤在一行必然打架
+  g.fillStyle = '#1b1c21';
+  g.beginPath(); g.roundRect ? g.roundRect(160, 214, 63, 18, 6) : g.rect(160, 214, 63, 18); g.fill();
+  txt('Rescan', 191, 226, 7.5, 'rgba(255,255,255,.8)', 'center', 500);
+
+  if (ui.scanning) {
+    txt('scanning the local network…', 120, 48, 8.5, 'rgba(255,255,255,.45)', 'center');
+    return;
+  }
+
+  if (!ui.hosts.length) {
+    txt('no computer found', 120, 100, 9.5, 'rgba(255,255,255,.5)', 'center');
+    txt('same wifi? then Scan again', 120, 116, 8, 'rgba(255,255,255,.32)', 'center');
+    return;
+  }
+
+  txt(ui.hosts.length + ' computer' + (ui.hosts.length > 1 ? 's' : '') + ' found - tap one',
+      120, 48, 8.5, 'rgba(255,255,255,.45)', 'center');
+
+  ui.hosts.slice(0, 3).forEach((h, i) => {
+    const r = scanCardRect(i);
+    g.fillStyle = '#0e0e0e';
+    g.beginPath(); g.roundRect ? g.roundRect(r.x, r.y, r.w, r.h, 8) : g.rect(r.x, r.y, r.w, r.h); g.fill();
+    txt(ell(h.name, 150, 10), 25, r.y + 18, 10, 'rgba(255,255,255,.9)');
+    txt(h.ip, 25, r.y + 34, 7.5, 'rgba(255,255,255,.42)');
+    txt('>', 208, r.y + 26, 11, 'rgba(255,255,255,.3)', 'right');
+  });
+}
+
+function drawKeypad() {
+  g.fillStyle = '#1b1c21';
+  g.beginPath(); g.roundRect ? g.roundRect(17, 10, 22, 18, 6) : g.rect(17, 10, 22, 18); g.fill();
+  txt('<', 28, 23, 9, 'rgba(255,255,255,.8)', 'center', 500);
+
+  txt('PAIR', 48, 17, 8, 'rgba(255,255,255,.34)');
+  const sel = ui.hosts[ui.sel] || { name: 'PC', ip: '' };
+  txt(ell(sel.name, 100, 9), 48, 31, 9, 'rgba(255,255,255,.75)');
+
+  const a = (ui.code + '___').slice(0, 3).split('').join(' ');
+  const b = (ui.code.slice(3) + '___').slice(0, 3).split('').join(' ');
+  txt(a, 84, 54, 19, '#f5f5f5', 'center', 600);
+  txt(b, 156, 54, 19, '#f5f5f5', 'center', 600);
+
+  txt(ui.pairMsg || 'code from the pc', 120, 68, 7.5,
+      ui.pairMsg ? '#f59e0b' : 'rgba(255,255,255,.34)', 'center');
+
+  KEYS.forEach((k, i) => {
+    const r = keyRect(i);
+    const ok = k === 'OK';
+    g.fillStyle = ok ? '#f59e0b' : '#131417';
+    g.beginPath(); g.roundRect ? g.roundRect(r.x, r.y, r.w, r.h, 7) : g.rect(r.x, r.y, r.w, r.h); g.fill();
+    if (!ok) { g.strokeStyle = 'rgba(255,255,255,.06)'; g.strokeRect(r.x + .5, r.y + .5, r.w - 1, r.h - 1); }
+    txt(k, r.x + r.w / 2, r.y + r.h / 2 + 5, k.length > 1 ? 9 : 13,
+        ok ? '#1a1200' : 'rgba(255,255,255,.88)', 'center', 600);
+  });
+}
+
+function drawPair() {
+  if (ui.pairMode === 'key') drawKeypad();
+  else drawScan();
+}
+
+function canvasPoint(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * 240 / r.width, y: (e.clientY - r.top) * 240 / r.height };
+}
+
+// 480 原生页用这个：canvas 本来就是 480，1 单位 = 1 像素
+function canvasPoint480(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * 480 / r.width, y: (e.clientY - r.top) * 480 / r.height };
+}
+
+function inRect(p, r) {
+  return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+}
+
+// 预览里可以让整块屏真的点起来：点电脑 → 输码 → 配对成功
+function pairTap(e) {
+  const p = canvasPoint(e);
+
+  if (ui.pairMode === 'scan') {
+    if (p.x >= 160 && p.x <= 223 && p.y >= 214 && p.y <= 232) { fakeScan(); return; }
+    ui.hosts.forEach((h, i) => {
+      if (!inRect(p, scanCardRect(i))) return;
+      ui.sel = i; ui.code = ''; ui.pairMsg = '';
+      ui.pairMode = 'key';
+    });
+    return;
+  }
+
+  if (p.x >= 17 && p.x <= 39 && p.y >= 10 && p.y <= 28) {
+    ui.pairMode = 'scan'; ui.code = ''; ui.pairMsg = ''; fakeScan(); return;
+  }
+
+  KEYS.forEach((k, i) => {
+    if (!inRect(p, keyRect(i))) return;
+    if (k === '<') {
+      ui.code = ui.code.slice(0, -1); ui.pairMsg = '';
+    } else if (k === 'OK') {
+      if (ui.code.length !== 6) { ui.pairMsg = 'need 6 digits'; return; }
+      ui.pairMsg = 'pairing...';
+      setTimeout(() => { ui.paired = true; ui.page = 2; ui.pairMsg = ''; syncUiPanel(); }, 900);
+    } else if (ui.code.length < 6) {
+      ui.code += k; ui.pairMsg = '';
+    }
+  });
+}
+
+// ---- 页 0：配额 ----
+// 版面参考 AgentMeter：一张卡、没有边框分隔的行、细长进度条、大号百分比、
+// 顶部一条没有坐标轴的走势线。这块用 480 原生坐标 —— 真机就是 480×480，
+// 1 单位 = 1 像素；别的页仍是 240 单位画完放大 2 倍，放大会把字糊掉。
+const SANS = '"Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
+const QX = 34, QR = 446, QW = QR - QX;   // 内容边距（真机同值）
+const Q_HIST = 40;                        // 与固件 BUDDY_HIST_N、quota.py HIST_N 一致
+const Q_ID = { CURSOR: '#60A5FA', WORKBUDDY: '#34D399', DSH: '#C084FC' };
+
+function sf(size, weight) { g.font = (weight || 400) + ' ' + size + 'px ' + SANS; }
+function stxt(s, x, y, size, color, align, weight) {
+  sf(size, weight); g.fillStyle = color; g.textAlign = align || 'left';
+  g.fillText(s, x, y); g.textAlign = 'left';
+}
+function sEll(s, maxPx, size, weight) {
+  sf(size, weight);
+  if (g.measureText(s).width <= maxPx) return s;
+  let o = s;
+  while (o.length > 1 && g.measureText(o + '…').width > maxPx) o = o.slice(0, -1);
+  return o + '…';
+}
+function rrect(x, y, w, h, r) {
+  g.beginPath();
+  if (g.roundRect) { g.roundRect(x, y, w, h, r); return; }
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+function hexA(hex, a) {
+  const v = parseInt(hex.slice(1), 16);
+  return 'rgba(' + (v >> 16 & 255) + ',' + (v >> 8 & 255) + ',' + (v & 255) + ',' + a + ')';
+}
+
+// 谁是谁：颜色跟 provider 绑定（跟"多危险"无关），这样图例、走势线、图标块
+// 三处是同一个色；危险程度只体现在进度条和数字上。
+function identCol(q) {
+  const k = (q.name || '').toUpperCase().replace(/[^A-Z]/g, '');
+  return Q_ID[k] || '#94A3B8';
+}
+
+function quotaColor(p) {
+  if (p < 0)  return '#6b7280';
+  if (p < 60) return '#22c55e';
+  if (p < 85) return '#f59e0b';
+  return '#ef4444';
+}
+
+function qDot(x, y, r, col) { g.fillStyle = col; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); }
+
+function qNav(idx) {
+  for (let i = 0; i < 6; i++) qDot(240 + (i - 2.5) * 13, 451, 3.5,
+                                  i === idx ? 'rgba(255,255,255,.9)' : 'rgba(255,255,255,.16)');
+}
+
+// AgentMeter 的图标是 SF Symbols（hexagon+circle / asterisk / sparkle /
+// cube.transparent），字库搬不过来，这里用 path 复刻同样的三个图元，
+// 坐标与固件 ui.cpp 的 MK_* 数组一字不差（40×40 chip 内，圆心 20,20）。
+const Q_MARK = { CURSOR: 'cube', WORKBUDDY: 'star', DSH: 'spark' };
+
+function qPoly(pts, dx, dy, col) {
+  g.beginPath();
+  pts.forEach((p, i) => i ? g.lineTo(dx + p[0], dy + p[1]) : g.moveTo(dx + p[0], dy + p[1]));
+  g.strokeStyle = col; g.lineWidth = 2; g.lineJoin = 'round'; g.lineCap = 'round';
+  g.stroke();
+}
+
+function qMark(kind, dx, dy, col) {
+  if (kind === 'cube') {
+    qPoly([[29,15],[20,10],[11,15],[11,25],[20,30],[29,25],[29,15]], dx, dy, col);
+    qPoly([[20,10],[20,20],[11,25]], dx, dy, col);
+    qPoly([[20,20],[29,25]], dx, dy, col);
+  } else if (kind === 'star') {
+    qPoly([[10,20],[30,20]], dx, dy, col);
+    qPoly([[25,11],[15,29]], dx, dy, col);
+    qPoly([[15,11],[25,29]], dx, dy, col);
+  } else if (kind === 'spark') {
+    qPoly([[20,9],[22,18],[31,20],[22,22],[20,31],[18,22],[9,20],[18,18],[20,9]], dx, dy, col);
+  }
+}
+
+// y = 卡片顶端。坐标与固件 ui.cpp 的 Q_CARD_H / Q_BAR_Y / apply_quota 对齐：
+// 卡 412×98 圆角 18，chip 在 (16,14) 40×40，名字 x=70，百分比右对齐贴内边距 16，
+// 进度条 (16, 74) 380×8 圆角 4。
+function qRow(q, y) {
+  const pct = Math.round(q.pct ?? -1);
+  const idc = identCol(q);
+  const sev = quotaColor(pct);
+  // 真机拿到的是 fv/fs（wire 上的 v/s），这里用同一对，副标题才不会只在一端对
+  const val = q.fv || q.value || '';
+  const sb  = q.fs || q.sub || '';
+  const sub = (pct < 0 || !val) ? sb
+            : (sb.indexOf(val) >= 0 || !sb) ? (sb || val)
+            : val + '  ·  ' + sb;
+
+  g.fillStyle = '#0E0E0E';
+  rrect(QX, y, QW, 98, 18); g.fill();
+
+  g.fillStyle = hexA(idc, .2);
+  g.beginPath(); g.arc(QX + 36, y + 34, 20, 0, Math.PI * 2); g.fill();
+  const kind = Q_MARK[(q.name || '').trim().toUpperCase()];
+  if (kind) qMark(kind, QX + 16, y + 14, idc);
+  else stxt((q.name || '?').trim().charAt(0).toUpperCase(), QX + 36, y + 41, 16, idc, 'center', 600);
+
+  stxt(sEll(q.name || '', 190, 16, 600), QX + 70, y + 27, 16, '#EDEDED', 'left', 600);
+
+  if (pct < 0) {                       // 余额型：没有分母，用数字本身说话，垂直居中
+    // 符号（¥/$）用 15px 小字贴在数字左边：Montserrat 没有 U+00A5，
+    // 24px 直接画会出空心方块；拆开画也更像正经价格排版。
+    const m = /^[^0-9+\-]*/.exec(val || '');
+    const pre = m ? m[0] : '';
+    const num = (val || '').slice(pre.length) || '--';
+    sf(20, 500);
+    const nw = g.measureText(num).width;
+    if (pre) {
+      sf(15, 500);
+      const pw = g.measureText(pre).width + 2;
+      stxt(pre, QR - 16 - nw - pw, y + 57, 15, '#B6BBC2', 'left', 500);
+    }
+    stxt(num, QR - 16, y + 57, 20, '#B6BBC2', 'right', 500);
+  } else {
+    stxt(pct + '%', QR - 16, y + 32, 28, '#F5F5F5', 'right', 600);
+  }
+
+  stxt(sEll(sub, 326, 12), QX + 70, y + 54, 12, '#7E848D');
+
+  if (pct >= 0) {
+    g.fillStyle = '#1C1C1E';
+    rrect(QX + 16, y + 74, QW - 32, 8, 4); g.fill();
+    if (pct > 0) {
+      g.fillStyle = sev;
+      rrect(QX + 16, y + 74, Math.max(8, (QW - 32) * Math.min(100, pct) / 100), 8, 4); g.fill();
+    }
+  }
+}
+
+// ---- 页 0 · 番茄钟 ----
+// 设备上的计时跑在固件里（ui.cpp 的 pomo_tick），网页这份只是为了走查版式：
+// 同样的 25/5 分钟、同样的三种颜色、同样"到点不自动开跑"。
+const POMO_FOCUS = 1500, POMO_BREAK = 300;
+const pomo = { st: 'ready', run: false, left: POMO_FOCUS, end: 0, done: 0, fresh: false };
+
+function pomoTotal() { return pomo.st === 'break' ? POMO_BREAK : POMO_FOCUS; }
+
+// 走查用：?pomo=run|paused|break 把计时器摆到某个状态，省得真等 25 分钟
+(function seedPomo() {
+  const s = new URLSearchParams(location.search).get('pomo');
+  if (!s) return;
+  if (s === 'run')    { pomo.st = 'focus'; pomo.left = 1024; pomo.end = Date.now() + 1024e3; pomo.run = true; }
+  if (s === 'paused') { pomo.st = 'focus'; pomo.left = 683; pomo.done = 2; }
+  if (s === 'break')  { pomo.st = 'break'; pomo.left = 245; pomo.done = 3; pomo.end = Date.now() + 245e3; pomo.run = true; }
+})();
+
+function pomoTick() {
+  if (!pomo.run) return;
+  const left = Math.ceil((pomo.end - Date.now()) / 1000);
+  if (left > 0) { pomo.left = left; return; }
+  pomo.run = false; pomo.fresh = true;
+  if (pomo.st === 'focus') { pomo.done++; pomo.st = 'break'; pomo.left = POMO_BREAK; }
+  else                     { pomo.st = 'focus'; pomo.left = POMO_FOCUS; }
+}
+
+function pomoTap() {
+  if (pomo.run) {
+    pomo.left = Math.max(0, Math.ceil((pomo.end - Date.now()) / 1000));
+    pomo.run = false; pomo.fresh = false;
+  } else {
+    if (pomo.st === 'ready') { pomo.st = 'focus'; pomo.left = POMO_FOCUS; }
+    if (pomo.left <= 0) pomo.left = pomoTotal();
+    pomo.end = Date.now() + pomo.left * 1000;
+    pomo.run = true; pomo.fresh = false;
+  }
+}
+
+function pomoReset() {
+  pomo.run = false; pomo.fresh = false; pomo.st = 'ready'; pomo.left = POMO_FOCUS;
+}
+
+function drawPomo() {
+  stxt('POMODORO', QX, 84, 10, '#6B7280', 'left', 500);
+  stxt('CYCLE ' + pomo.done, QR, 84, 10, '#3F444B', 'right', 500);
+
+  const cx = 240, cy = 240, R = 141, LW = 14;
+
+  g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2);
+  g.strokeStyle = '#141414'; g.lineWidth = LW; g.stroke();
+
+  // 环表示"还剩多少"：从 12 点顺时针，越跑越短（与固件 lv_arc_set_angles 同向）
+  const frac = pomo.st === 'ready' ? 0 : pomo.left / pomoTotal();
+  if (frac > 0) {
+    g.beginPath();
+    g.arc(cx, cy, R, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
+    g.strokeStyle = pomo.st === 'break' ? '#22C55E' : (pomo.run ? '#F59E0B' : '#8A6A1F');
+    g.lineWidth = LW; g.lineCap = 'round'; g.stroke(); g.lineCap = 'butt';
+  }
+
+  const mm = String(Math.floor(pomo.left / 60)).padStart(2, '0');
+  const ss = String(pomo.left % 60).padStart(2, '0');
+  stxt(mm + ':' + ss, cx, cy + 2, 48, '#F5F5F5', 'center', 600);
+
+  let ph;
+  if (pomo.st === 'break') ph = pomo.run ? 'BREAK' : (pomo.fresh ? 'BREAK' : 'PAUSED');
+  else                     ph = pomo.st === 'ready' ? 'FOCUS' : (pomo.run ? 'FOCUS' : 'PAUSED');
+  stxt(ph, cx, cy + 42, 16, pomo.st === 'break' ? '#22C55E' : '#9CA3AF', 'center');
+
+  let hint;
+  if (pomo.run)                     hint = 'tap to pause';
+  else if (pomo.st === 'ready')     hint = 'tap to start  ·  hold to reset';
+  else if (pomo.fresh)              hint = pomo.st === 'break' ? 'focus done  ·  start the break'
+                                                             : 'break done  ·  start the next one';
+  else                              hint = 'tap to resume  ·  hold to reset';
+  stxt(hint, 240, 413, 12, '#6B7280', 'center');
+
+  dots(6, 1);
+}
+
+// ---- 页 0 · WATER：喝水提醒就是这一页 ----
+// 到点不再盖一层整屏弹窗，而是滑到这一页（固件 water_show → ui_go(UI_V_WATER)），
+// 40 秒没人点就退、十分钟后再来；点整页 = 记一杯。预览 ?water=1 就是这一页。
+const WCOL = '#38BDF8';
+const water = { cups: 3, every: 45, open: false };
+
+function drawWater() {
+  stxt('WATER', QX, 84, 10, '#6B7280', 'left', 500);
+  stxt(water.every ? 'EVERY ' + water.every + ' MIN' : 'OFF', QR, 84, 10, '#3F444B', 'right', 500);
+
+  // 一杯水：细线勾的玻璃杯 + 两道水面（与固件 build_water 同坐标）
+  g.strokeStyle = WCOL; g.lineWidth = 2; g.lineCap = 'round';
+  g.beginPath();
+  g.moveTo(203, 96); g.lineTo(275, 96); g.lineTo(265, 188); g.lineTo(213, 188); g.closePath();
+  g.stroke();
+  g.beginPath(); g.moveTo(210, 148); g.lineTo(268, 148); g.stroke();
+  g.beginPath(); g.moveTo(212, 166); g.lineTo(266, 166); g.stroke();
+  g.lineCap = 'butt';
+
+  stxt(String(water.cups), 240, 228, 48, '#F5F5F5', 'center', 600);
+  stxt('CUPS TODAY', 240, 258, 12, '#6B7280', 'center');
+
+  let state;
+  if (water.open)         state = 'TIME TO DRINK';
+  else if (!water.every)  state = 'reminders are off';
+  else                    state = 'next reminder in ' + water.every + 'm';
+  stxt(state, 240, 308, 20, water.open ? WCOL : '#6B7280', 'center');
+
+  stxt(water.open ? 'tap to log a cup' : 'tap anywhere to log a cup', 240, 354, 12,
+       '#6B7280', 'center');
+
+  dots(6, 0);
+}
+
+function drawQuota() {
+  const items = (st.quota && st.quota.items) || [];
+
+  stxt('QUOTA', QX, 84, 10, '#6B7280', 'left', 500);
+  stxt('USED', QR, 84, 10, '#3F444B', 'right', 500);
+
+  if (!items.length) {
+    stxt('waiting for the bridge…', QX + QW / 2, 272, 13, '#4B5563', 'center');
+  } else {
+    // 一家一张卡：图元 + 名字 + 大号百分比 + 粗进度条（108 起，卡高 98，间距 8）
+    items.slice(0, 3).forEach((q, i) => qRow(q, 108 + i * 106));
+  }
+
+  qNav(2);
+}
+
+// ---- 已配对：左右滑动的四页 ----
+const ROWS = [
+  ['WiFi',   () => ui.ssid || '-'],
+  ['Address',() => ui.ip],
+  ['Signal', () => ui.rssi || '-'],
+  ['Battery',() => ui.batt],
+  ['Computer',() => ui.client || 'desktop'],
+  ['Last frame',() => st.connected ? 'just now' : 'none'],
+];
+
+function drawDevices() {
+  stxt('DEVICE', QX, 84, 10, '#6B7280', 'left', 500);
+  ROWS.forEach((r, i) => {
+    const y = 92 + i * 56;
+    g.fillStyle = '#0E0E0E';
+    rrect(34, y, 412, 46, 12); g.fill();
+    stxt(r[0], 50, y + 29, 14, '#6B7280');
+    stxt(sEll(r[1](), 240, 14), 430, y + 29, 14, '#F5F5F5', 'right');
+  });
+  dots(6, 4);
+}
+
+function drawSettings() {
+  stxt('SETTINGS', QX, 84, 10, '#6B7280', 'left', 500);
+
+  stxt('Brightness', 42, 117, 14, '#6B7280');
+  stxt(Math.round(ui.bright / 255 * 100) + '', 380, 117, 14, '#F5F5F5', 'right');
+  g.fillStyle = '#141414'; rrect(42, 136, 396, 6, 3); g.fill();
+  g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 136, 396 * ui.bright / 255, 6, 3); g.fill();
+  g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 139, 7, 0, 7); g.fill();
+
+  // 喝水提醒：整行可点，30 / 45 / 60 / off 循环（设备上没有下拉框）
+  stxt('Water', 42, 164, 14, '#6B7280');
+  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 164, 14, '#F5F5F5', 'right');
+
+  [['Forget WiFi', 42], ['Reboot', 248]].forEach(([label, x]) => {
+    g.fillStyle = '#141414'; rrect(x, 184, 190, 48, 14); g.fill();
+    stxt(label, x + 95, 213, 14, 'rgba(255,255,255,.82)', 'center', 500);
+  });
+
+  g.fillStyle = '#0E0E0E'; rrect(42, 252, 396, 128, 16); g.fill();
+  stxt('AgentDeck', 62, 270, 14, '#F5F5F5');
+  stxt('firmware 0.3.0', 62, 296, 12, '#6B7280');
+  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 318, 12, '#6B7280');
+  stxt('bridge :8788   device :80', 62, 340, 12, '#4B5563');
+
+  dots(6, 5);
+}
+
+// ---- 详情页：点开一条会话 ----
+// 真机上的数据流是「点一下 → /api/state 的回执里带 want → 电脑补一帧 dt」，
+// 网页这边 /state 里已经带着完整 detail，所以直接把 content 拿来渲染同一套版面。
+let detail = null;
+let detailAuto = false;
+
+function rowRect(i) { return { x: 34, y: 92 + i * 82, w: 412, h: 72 }; }
+
+function wrapText(text, maxPx, size) {
+  sf(size);
+  const out = [];
+  // 正文里带换行（wb 的 dx 就是这样：context / unread / cwd 三行）。固件端有
+  // LV_LABEL_LONG_WRAP，'\n' 自己就是换行；canvas 的 fillText 不认它，所以这里先按
+  // 段落切，段内再按宽度折——两边看到的行数才一致。
+  for (const para of String(text || '').split(/\r?\n/)) {
+    let line = '';
+    const push = () => { if (line) out.push(line); line = ''; };
+    for (const ch of para) {
+      if (g.measureText(line + ch).width > maxPx && line) {
+        // 别把英文单词劈两半：退到最近的空格；中文没空格就硬断
+        const sp = line.lastIndexOf(' ');
+        if (sp > 0 && ch !== ' ') { out.push(line.slice(0, sp)); line = line.slice(sp + 1) + ch; }
+        else { push(); line = ch; }
+      } else {
+        line += ch;
+      }
+    }
+    push();
+  }
+  return out;
+}
+
+function drawDetail(d) {
+  const col = C[d.s] || C.off;
+
+  stxt('DETAIL', QX, 38, 12, '#6B7280');
+  stxt((WORD[d.s] || '-') + '   ' + mmss(d.e || 0), QR, 38, 12, '#6B7280', 'right');
+  g.fillStyle = 'rgba(255,255,255,.06)'; g.fillRect(QX, 62, QW, 1);
+
+  stxt(sEll(d.label || '-', QW, 20, 600), QX, 103, 20, '#F5F5F5', 'left', 600);
+
+  const body = d.dx || d.d || '(no detail)';
+  const lines = wrapText(body, QW, 16);
+  lines.slice(0, 9).forEach((ln, i) => stxt(ln, QX, 143 + i * 24, 16, '#D6D9DE'));
+
+  const foot = [d.a, d.n ? 'step ' + d.n : '', d.m, d.x].filter(Boolean).join('  ·  ');
+  stxt(sEll(foot, QW, 12), QX, 408, 12, '#6B7280');
+  stxt('tap anywhere to close', 240, 452, 12, '#4B5563', 'center');
+}
+
+function drawTasks() {
+  if (st.total > 1) {
+    stxt(st.total + ' agent' + (st.total === 1 ? '' : 's'), QX, 84, 12, '#9CA3AF');
+    if (st.needs > 0)
+      stxt(st.needs + ' NEED' + (st.needs === 1 ? 'S' : '') + ' YOU', QR, 84, 12,
+           '#F59E0B', 'right', 600);
+    drawList();
+  } else {
+    stxt(sEll((st.sessions[0] || {}).label || 'TASKS', 250, 12), QX, 84, 12, '#9CA3AF');
+    if (st.needs > 0)
+      stxt(st.needs + ' NEED' + (st.needs === 1 ? 'S' : '') + ' YOU', QR, 84, 12,
+           '#F59E0B', 'right', 600);
+    drawSingle();
+  }
+  dots(6, 3);
+}
+
+// ---- 离线时钟页 ----
+// 电脑安静两分钟之后整屏换成这块表。坐标与 firmware/src/ui.cpp 的 build_clock()
+// 一一对应：brand y26 / 胶囊 y25 / 分隔线 y62 / 时间 y96(48px) / 日期 y170 /
+// 天气 y232 / 来源 y274 / 提示 y440。
+const WMO_STEPS = [[0, 'CLEAR'], [2, 'PARTLY CLOUDY'], [3, 'OVERCAST'], [48, 'FOG'],
+                   [57, 'DRIZZLE'], [67, 'RAIN'], [77, 'SNOW'], [82, 'SHOWERS'],
+                   [86, 'SNOW SHOWERS'], [99, 'THUNDER']];
+
+function wmoWord(c) {
+  if (c == null || c < 0) return 'weather n/a';
+  for (const [k, w] of WMO_STEPS) if (c <= k) return w;
+  return 'THUNDER';
+}
+
+let wxNow = null;            // {t, c} —— 预览里直接问 open-meteo
+let wxAsked = false;
+
+async function loadWeatherPreview() {
+  wxAsked = true;
+  const q = new URLSearchParams(location.search);
+  const forced = q.get('wx');            // ?clock=1&wx=27.5,51 —— 只为版式走查，不联网
+  if (forced) {
+    const [t, c] = forced.split(',').map(Number);
+    wxNow = { t: t, c: c, at: Date.now() };
+    return;
+  }
+  const w = st.wx || { la: 31.22, lo: 121.46, city: 'Shanghai' };
+  try {
+    const r = await fetch('https://api.open-meteo.com/v1/forecast?latitude=' + w.la +
+                          '&longitude=' + w.lo + '&current=temperature_2m,weather_code');
+    const j = await r.json();
+    wxNow = { t: j.current.temperature_2m, c: j.current.weather_code, at: Date.now() };
+  } catch (e) {
+    wxNow = null;
+  }
+}
+
+function drawClock() {
+  const d = new Date();
+  const p2 = (n) => String(n).padStart(2, '0');
+  const WD = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+  const MO = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+
+  stxt('AgentDeck', QX, 42, 20, '#F5F5F5', 'left', 600);
+
+  g.strokeStyle = hexA('#F59E0B', .6); g.lineWidth = 1;
+  rrect(QR - 66 + .5, 25.5, 65, 21, 10.5); g.stroke();
+  stxt('NO PC', QR - 33, 40, 10, '#F59E0B', 'center', 600);
+
+  g.fillStyle = 'rgba(255,255,255,.06)'; g.fillRect(QX, 62, QW, 1);
+
+  stxt(p2(d.getHours()) + ':' + p2(d.getMinutes()), 240, 134, 48, '#F5F5F5', 'center', 600);
+  stxt(WD[d.getDay()] + ' ' + d.getDate() + ' ' + MO[d.getMonth()], 240, 182, 16,
+       '#9CA3AF', 'center');
+
+  const w = st.wx || { city: 'Shanghai' };
+  if (wxNow) {
+    stxt(Math.round(wxNow.t) + '°C  ' + wmoWord(wxNow.c), 240, 247, 20, '#F5F5F5', 'center');
+    const mins = Math.max(0, Math.round((Date.now() - wxNow.at) / 60000));
+    stxt((w.city || '') + '  ·  weather ' + (mins < 2 ? 'just now' : mins + 'm ago'),
+         240, 283, 12, '#6B7280', 'center');
+  } else {
+    stxt('looking for weather…', 240, 247, 20, '#F5F5F5', 'center');
+    stxt(w.city || '—', 240, 283, 12, '#6B7280', 'center');
+  }
+
+  // 设备上是"距上一帧多久"，预览里没有这个概念，就写死一句同样的提示
+  stxt('no pc  ·  tap to see the last screen', 240, 449, 12, '#4B5563', 'center');
+}
+
+function draw() {
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.fillStyle = '#000'; g.fillRect(0, 0, 480, 480);
+
+  if (!ui.paired) {
+    g.save(); g.scale(2, 2);           // 配对页仍是 240 单位画完放大
+    drawPair();
+    g.restore();
+  } else if (SHOW_CLOCK) {
+    drawClock();
+  } else {
+    const [p, c] = linkPill();
+    drawHead(p, c);
+    pomoTick();                       // 自己的计时器：和设备的 pomo_tick 一样每帧看一眼
+    if (ui.page === 0)      drawWater();
+    else if (ui.page === 1) drawPomo();
+    else if (ui.page === 2) drawQuota();
+    else if (ui.page === 3) drawTasks();
+    else if (ui.page === 4) drawDevices();
+    else                    drawSettings();
+
+    // 详情页盖在最上层：和固件一样，它是一整屏遮罩，不是第五个滑动页
+    if (detail) {
+      g.fillStyle = '#050505'; g.fillRect(0, 0, 480, 480);
+      drawDetail(detail);
+    }
+  }
+
+  requestAnimationFrame(draw);
+}
+
+// 设计走查用：?demo=1 拿一组假数据把走势线和三行填满 —— 真数据要跑满十分钟
+// 才有一条线。默认关，页面上右侧会标 demo。
+const DEMO = new URLSearchParams(location.search).get('demo') === '1';
+// ?one=1：强制单会话，用来看任务页的大圆环版式。真机上单会话才走这条路，
+// 而电脑上 WorkBuddy 常年有会话，本地预览很难自然出现，所以留一个只在预览里生效的开关。
+const ONE = new URLSearchParams(location.search).get('one') === '1';
+// ?detail=1：直接打开详情页
+const SHOW_DETAIL = new URLSearchParams(location.search).get('detail') === '1';
+// ?clock=1：电脑安静两分钟之后的那块表。设备自己取 NTP 和天气（firmware/src/net.cpp
+// 的 wx_tick），网页这边用本机时间 + 直接问 open-meteo，只为走查版式。
+const SHOW_CLOCK = new URLSearchParams(location.search).get('clock') === '1';
+// ?water=1：直接看最左边那页；?water=1&open=1 看"到点了"的高亮态；
+// ?cups=1 顺便看不带复数的写法
+const SHOW_WATER = new URLSearchParams(location.search).get('water') === '1';
+if (SHOW_WATER) { ui.page = 0; water.open = new URLSearchParams(location.search).get('open') === '1'; }
+const WATER_CUPS = parseInt(new URLSearchParams(location.search).get('cups'), 10);
+if (WATER_CUPS >= 0) water.cups = WATER_CUPS;
+const DEMO_SESSION = {
+  label: 'photo-dedup', s: 'work', a: 'SHELL', d: 'python -m pytest tests/test_verify.py',
+  e: 95, n: 1, m: 'opus-4.5', x: '', sid: 'demo', ag: 'cu',
+};
+const DEMO_QUOTA = (() => {
+  if (!DEMO) return null;
+  const hist = [];
+  for (let k = 0; k < 40; k++) {
+    const t = k / 39;
+    hist.push({
+      cursor:    Math.round(8 + 46 * t + Math.sin(k / 3.1) * 1.6),
+      workbuddy: Math.round(21 + 13 * t + Math.sin(k / 5.3) * 1.2),
+      dsh:       -1,
+    });
+  }
+  return {
+    connected: true,
+    items: [
+      { id:'cursor', name:'CURSOR', pct:57, value:'57%',
+        sub:'resets in 4d 20h', ok:true },
+      { id:'workbuddy', name:'WORKBUDDY', pct:34, value:'101.4k / 300k',
+        sub:'context · fullest of 2 sessions', ok:true },
+      { id:'dsh', name:'DSH', pct:-1, value:'¥8.54',
+        sub:'balance · available', ok:true },
+    ],
+    hist, ts: Date.now() / 1000, warn: {},
+  };
+})();
+
+// 演示用的"扫描"：1.2 秒后假装找到了这台电脑
+function fakeScan() {
+  presetPair = false;
+  ui.scanning = true;
+  ui.hosts = [];
+  ui.sel = -1;
+  setTimeout(() => {
+    ui.hosts = [{ name: 'DESKTOP-8KQ', ip: '192.168.5.6' }];
+    ui.scanning = false;
+  }, 1200);
+}
+if (!presetPair) setTimeout(fakeScan, 600);
+
+// 左右滑动 / 方向键切页（只在已配对时）；点一下 = 打开或关掉详情页
+let dragX = null;
+let holdTimer = 0;
+let holdPt = null;                        // 按下的屏幕坐标：走远了就不算长按
+cv.addEventListener('pointerdown', e => {
+  dragX = e.clientX;
+  holdPt = { x: e.clientX, y: e.clientY };
+  // 长按 = 重置。设备上不用 LVGL 的 LONG_PRESSED：五页是 tileview 的 tile，
+  // 手指按住不动也会抖过 scroll_limit，LVGL 就把这次按下当成滑页、LONG_PRESSED
+  // 再也不发；固件里改成 PRESSING 自己算，这里跟着对齐 700ms / 18px。
+  holdTimer = setTimeout(() => {
+    if (dragX !== null && ui.paired && ui.page === 1 && !detail) { pomoReset(); dragX = null; }
+  }, 700);
+});
+cv.addEventListener('pointermove', e => {
+  if (!holdPt) return;
+  if (Math.abs(e.clientX - holdPt.x) > 18 || Math.abs(e.clientY - holdPt.y) > 18) {
+    clearTimeout(holdTimer);              // 在滑页，别把滑页当长按
+    holdPt = null;
+  }
+});
+cv.addEventListener('pointerup', e => {
+  clearTimeout(holdTimer);
+  holdPt = null;
+
+  // 喝水提醒盖着时，点哪儿都算"喝了"（固件里整页就是一个按钮）
+  if (SHOW_WATER) { dragX = null; water.cups++; return; }
+
+  if (dragX === null) return;
+  const dx = e.clientX - dragX; dragX = null;
+  if (!ui.paired) { pairTap(e); return; }
+
+  if (Math.abs(dx) < 40) {
+    // 详情页开着：点哪儿都是"关掉"（固件也是这么做的，整屏都是关闭按钮）
+    if (detail) { detail = null; return; }
+    if (ui.page === 0) {                        // 喝水页：整页都是"记一杯"
+      water.cups++; water.open = false; return;
+    }
+    if (ui.page === 1) { pomoTap(); return; }   // 番茄钟：整页都是按钮
+    if (ui.page === 5) {                        // 设置页：点 Water 那行换节奏
+      const p = canvasPoint480(e);
+      if (p.y >= 146 && p.y <= 176) {
+        const seq = [30, 45, 60, 0];
+        let k = seq.indexOf(water.every); if (k < 0) k = 1;
+        water.every = seq[(k + 1) % 4];
+      }
+      return;
+    }
+    if (ui.page !== 3) return;
+    const p = canvasPoint480(e);
+    const rows = (st.sessions || []).slice(0, 4);
+    if (rows.length > 1) {
+      for (let i = 0; i < rows.length; i++) if (inRect(p, rowRect(i))) { detail = rows[i]; return; }
+    } else if (rows.length === 1) {
+      detail = rows[0];
+    }
+    return;
+  }
+
+  if (detail) { detail = null; return; }
+  ui.page = Math.max(0, Math.min(5, ui.page + (dx < 0 ? 1 : -1)));
+});
+addEventListener('keydown', e => {
+  if (!ui.paired) return;
+  if (e.key === 'ArrowRight') ui.page = Math.min(5, ui.page + 1);
+  if (e.key === 'ArrowLeft')  ui.page = Math.max(0, ui.page - 1);
+});
+
+async function pollState() {
+  try {
+    const r = await fetch('/state', { cache:'no-store' });
+    st = await r.json();
+    lastOk = Date.now();     // 能拿到 /state = 电脑连着，胶囊看的是这个时间
+  } catch (e) {
+    st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] } };
+  }
+  if (DEMO_QUOTA) st.quota = DEMO_QUOTA;
+  if (ONE) { st.sessions = [DEMO_SESSION]; st.total = 1; st.needs = 0; st.agg = 'work'; }
+  // ?detail=1：走查详情页用（真机要手指点一下，预览没法真去点）。只自动开一次，
+  // 否则点掉之后轮询又把它弹回来。
+  if (SHOW_DETAIL && !detailAuto) { detail = (st.sessions || [])[0] || null; detailAuto = true; }
+  if (SHOW_CLOCK && !wxAsked) loadWeatherPreview();
+  try {
+    document.getElementById('dot').className = 'dot' + (linkPill()[0] === 'OFFLINE' ? ' off' : '');
+    document.getElementById('v-agg').textContent = DEMO ? 'demo' : st.agg;
+    document.getElementById('v-total').textContent = st.total;
+    document.getElementById('v-needs').textContent = st.needs;
+  } catch (e) { /* 页面还没渲染完 */ }
+}
+
+/* ---------- 设备与配对 ---------- */
+let probe = null;
+
+document.querySelectorAll('.nav button').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('.nav button').forEach(x => x.classList.toggle('on', x === b));
+    document.getElementById('tab-screen').hidden = b.dataset.tab !== 'screen';
+    document.getElementById('tab-pair').hidden = b.dataset.tab !== 'pair';
+    if (b.dataset.tab === 'pair') { loadLocal(); loadCode(); pollDevices(); }
+  };
+});
+
+// 配对码：这台电脑出码，屏幕上输入。倒计时只是展示，轮换由服务端做。
+async function loadCode() {
+  try {
+    const r = await fetch('/pair/code', { cache:'no-store' });
+    const d = await r.json();
+    const c = String(d.code || '000000');
+    document.getElementById('c-code').textContent = c.slice(0, 3) + '-' + c.slice(3);
+    const left = d.left || 0;
+    document.getElementById('c-left').textContent = d.locked
+      ? '锁定中'
+      : Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + ' 后轮换';
+    document.getElementById('c-note').textContent = d.locked
+      ? '错误次数太多，等一分钟' : '';
+  } catch (e) {
+    document.getElementById('c-code').textContent = '——';
+    document.getElementById('c-left').textContent = '桥接未运行';
+  }
+}
+
+document.getElementById('c-rotate').onclick = async () => {
+  const b = document.getElementById('c-rotate');
+  b.disabled = true;
+  try {
+    await fetch('/pair/rotate', { method: 'POST' });
+    await loadCode();
+  } finally { b.disabled = false; }
+};
+
+setInterval(() => {
+  if (!document.getElementById('tab-pair').hidden) loadCode();
+}, 3000);
+
+// 本机桥接地址：应用里要能一眼看到服务在哪，不用去翻终端窗口
+async function loadLocal() {
+  try {
+    const r = await fetch('/local', { cache:'no-store' });
+    const d = await r.json();
+    const u = document.getElementById('l-url');
+    // 显示局域网地址：这才是"这台机器在这张网里叫什么"，127.0.0.1 只在它自己身上成立
+    u.textContent = d.ip + ':' + d.port;
+    u.title = '本机监听 ' + d.host + ':' + d.port;
+    const st = document.getElementById('l-st');
+    st.textContent = '运行中 · ' + d.version;
+    st.className = 'st ok';
+  } catch (e) {
+    const st = document.getElementById('l-st');
+    st.textContent = '未启动';
+    st.className = 'st off';
+  }
+}
+
+async function pollDevices() {  try {
+    const r = await fetch('/devices', { cache:'no-store' });
+    const d = await r.json();
+    const link = d.link || {};
+    document.getElementById('v-usb').textContent = link.usb ? (link.usbPort || 'connected') : '未连接';
+    document.getElementById('v-wifi').textContent = (link.wifiCount || 0) + ' 台在线 ' + (d.devices.filter(x=>x.online).length);
+
+    const list = document.getElementById('p-list');
+    if (!d.devices.length) {
+      list.innerHTML = '<div class="empty">还没有配对任何设备</div>';
+      return;
+    }
+    list.innerHTML = '';
+    d.devices.forEach(dev => {
+      const el = document.createElement('div');
+      el.className = 'dev';
+      const dot = dev.online ? '#22c55e' : '#6b7280';
+      el.innerHTML =
+        '<span class="dot" style="background:' + dot + ';margin:0"></span>' +
+        '<div class="info"><div class="n"></div><div class="ip"></div><div class="s"></div></div>' +
+        '<button>撤销</button>';
+      el.querySelector('.n').textContent = dev.name;
+      el.querySelector('.ip').textContent = dev.port === 80 ? dev.host : dev.host + ':' + dev.port;
+      el.querySelector('.s').textContent = dev.online
+        ? '在线 · seq ' + dev.seq
+        : (dev.lastError || '离线');
+      el.querySelector('button').onclick = async () => {
+        if (!confirm('撤销「' + dev.name + '」的配对？设备会回到配对页。')) return;
+        const rr = await fetch('/devices/revoke', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({ id: dev.id })
+        });
+        const dd = await rr.json();
+        if (dd.notice) alert(dd.notice);
+        pollDevices();
+      };
+      list.appendChild(el);
+    });
+  } catch (e) {}
+}
+
+/* ---------- 设备形态演示：配对页 / 三页滑动 ---------- */
+const PAGE_NAME = ['Water', 'Pomodoro', 'Quota', 'Tasks', 'Devices', 'Settings'];
+
+function syncUiPanel() {
+  document.getElementById('v-page').textContent = ui.paired ? PAGE_NAME[ui.page] : 'Pair';
+  document.getElementById('v-paired').textContent = ui.paired ? '已配对' : '未配对';
+  document.getElementById('v-toggle').textContent = ui.paired ? '模拟未配对' : '模拟已配对';
+}
+
+document.getElementById('v-toggle').onclick = () => {
+  ui.paired = !ui.paired;
+  if (!ui.paired) { ui.page = 2; ui.pairMode = 'scan'; ui.code = ''; ui.pairMsg = ''; fakeScan(); }
+  syncUiPanel();
+};
+
+document.getElementById('v-next').onclick = () => {
+  if (!ui.paired) return;
+  ui.page = (ui.page + 1) % 6;
+  syncUiPanel();
+};
+
+// 手势与键盘改的 page 也要回写侧栏
+setInterval(syncUiPanel, 400);
+syncUiPanel();
+
+draw(); pollState(); pollDevices(); loadLocal();
+
+// 还没配对过任何设备时，直接落在配对页 —— 第一次打开要知道下一步干什么
+(async () => {
+  const q = new URLSearchParams(location.search).get('tab');
+  if (q === 'pair') {
+    const b = document.querySelector('.nav button[data-tab="pair"]');
+    if (b) b.click();
+    return;
+  }
+  if (q === 'screen') return;
+  try {
+    const r = await fetch('/devices', { cache:'no-store' });
+    const d = await r.json();
+    if (!d.devices.length) {
+      const b = document.querySelector('.nav button[data-tab="pair"]');
+      if (b) b.click();
+    }
+  } catch (e) {}
+})();
+setInterval(pollState, 350);
+setInterval(() => { if (!document.getElementById('tab-pair').hidden) pollDevices(); }, 2000);
+</script>
+</body>
+</html>

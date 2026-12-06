@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+AgentDeck 桌面应用
+=====================
+
+原生窗口（tkinter）+ 后台桥接服务 + 托盘图标。
+
+为什么不用内嵌浏览器窗口：pywebview 6.2.1 + WebView2 在这台机器上渲染不出任何内容
+（连纯本地 HTML 都白屏，Chromium 报 "Failed to unregister class Chrome_WidgetWin_0"）。
+而这个窗口的唯一职责就是把地址告诉用户 —— 它必须 100% 可靠，所以用原生控件画。
+
+高 DPI：启动即声明 per-monitor DPI 感知，并按实际 DPI 同时放大窗口与字体，
+否则 150% 缩放的屏上会被系统位图拉伸，字发虚、窗口尺寸对不上。
+
+窗口职责（按重要性）：
+  1. 局域网地址（IP:端口）—— 手动在浏览器打开、手抄进设备都靠它
+  2. 6 位配对码 + 倒计时 —— 设备开机输码就在这一屏
+  3. 已配对设备的 IP 与在线状态
+  4. 三个动作：浏览器打开 / 独立窗口打开 / 换配对码
+
+用法：
+    python app.py                # 开发
+    AgentDeck.exe              # 打包后
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any, Optional
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+APP_NAME = "AgentDeck"
+PORT = 8788
+BASE = f"http://127.0.0.1:{PORT}"
+VERSION = "0.3.0"
+
+W_BASE = 840
+H_BASE = 526
+
+LOG_PATH = Path(os.environ.get("APPDATA", str(Path.home()))) / "AgentDeck" / "app.log"
+
+
+def enable_dpi_awareness() -> None:
+    """必须在 Tk() 之前调用；已经声明过会失败，忽略即可。"""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _open_log():
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        f = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        return open(os.devnull, "w")
+    f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+    return f
+
+
+LOG = _open_log()
+if sys.stdout is None or getattr(sys, "frozen", False):
+    sys.stdout = LOG
+if sys.stderr is None or getattr(sys, "frozen", False):
+    sys.stderr = LOG
+
+
+# ---------------------------------------------------------------------------
+# 服务侧
+# ---------------------------------------------------------------------------
+def http_json(path: str, timeout: float = 1.2) -> Optional[dict]:
+    try:
+        with urllib.request.urlopen(BASE + path, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def http_post(path: str, payload: Optional[dict] = None, timeout: float = 1.5) -> Optional[dict]:
+    try:
+        data = json.dumps(payload or {}).encode()
+        req = urllib.request.Request(BASE + path, data=data,
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def bridge_alive(timeout: float = 0.8) -> bool:
+    try:
+        with urllib.request.urlopen(BASE + "/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def run_bridge() -> None:
+    try:
+        import agentdeck_bridge
+        sys.argv = ["agentdeck_bridge.py"]
+        agentdeck_bridge.main()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+
+
+def lan_ip() -> str:
+    """走 UDP connect 让内核挑真实出口网卡，不发包。和 /local 里同一套逻辑。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 53))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def open_edge_app(url: str) -> bool:
+    """Edge 的 --app 模式：没有地址栏，看起来就是一个独立应用窗口。"""
+    for exe in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
+        if os.path.exists(exe):
+            try:
+                subprocess.Popen([exe, f"--app={url}", "--window-size=1120,880"], close_fds=True)
+                return True
+            except OSError:
+                continue
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 配色 / 字体
+# ---------------------------------------------------------------------------
+BG = "#0a0a0c"
+CARD = "#141419"
+CARD2 = "#1b1b22"
+LINE = "#26262e"
+TEXT = "#ececf1"
+MUTED = "#8b8b96"
+DIM = "#5b5b66"
+GREEN = "#22c55e"
+AMBER = "#f59e0b"
+RED = "#ef4444"
+BLUE = "#2563eb"
+BLUE_HI = "#3b82f6"
+
+F_UI = "Microsoft YaHei UI"
+
+
+def pick_mono(root) -> str:
+    try:
+        import tkinter.font as tkfont
+        fams = set(tkfont.families(root))
+    except Exception:
+        fams = set()
+    for f in ("Cascadia Mono", "Consolas", "Courier New"):
+        if f in fams:
+            return f
+    return "TkFixedFont"
+
+
+class AgentDeckApp:
+    def __init__(self) -> None:
+        import tkinter as tk
+
+        enable_dpi_awareness()
+
+        self.tk = tk
+        self.tray = None
+        self.quitting = False
+        self.lan_url = f"http://{lan_ip()}:{PORT}/"
+        self.local_url = f"http://127.0.0.1:{PORT}/"
+        self._rot_busy = False
+        self._hid_hint = False      # 首次最小化时提示一次"退出在托盘右键"
+
+        root = self.root = tk.Tk()
+        dpi = root.winfo_fpixels("1i") or 96.0
+        self.scale = max(1.0, dpi / 96.0)
+        root.tk.call("tk", "scaling", dpi / 72.0)
+
+        root.title(f"{APP_NAME} · 127.0.0.1:{PORT}")
+        root.configure(bg=BG)
+        root.geometry(f"{self.px(W_BASE)}x{self.px(H_BASE)}")
+        root.minsize(self.px(780), self.px(500))
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.mono = pick_mono(root)
+        self._build()
+        root.update_idletasks()
+        print(f"[ui] dpi={dpi:.0f} scale={self.scale:.2f} want={self.px(W_BASE)}x{self.px(H_BASE)} "
+              f"now={root.winfo_width()}x{root.winfo_height()} "
+              f"req={root.winfo_reqwidth()}x{root.winfo_reqheight()} "
+              f"screen={root.winfo_screenwidth()}x{root.winfo_screenheight()}", flush=True)
+        self._center()
+        root.update_idletasks()
+        print(f"[ui] after center: {root.winfo_width()}x{root.winfo_height()} "
+              f"geom={root.geometry()}", flush=True)
+        try:
+            self._fit_lan()
+        except Exception as exc:
+            print(f"[ui] fit_lan failed: {type(exc).__name__}: {exc}", flush=True)
+        self.refresh()
+
+    # ------------------------------------------------------------------ 尺寸
+    def px(self, n: float) -> int:
+        return int(round(n * self.scale))
+
+    def _center(self) -> None:
+        r = self.root
+        w, h = self.px(W_BASE), self.px(H_BASE)
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        # 尺寸和位置一次给全：只给 "+x+y" 时 Tk 有时会沿用尚未生效的 1x1 requested size
+        r.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2 - self.px(20))}")
+
+    def _fit_lan(self) -> None:
+        """地址太长会被卡片裁掉，按容器宽度自动降字号，保证 :端口 永远看得见。"""
+        import tkinter.font as tkfont
+        text = self.lb_lan.cget("text")
+        maxw = max(self.lb_lan.winfo_width(), self.px(560)) - self.px(8)
+        size = 22
+        f = tkfont.Font(family=self.mono, size=size, weight="bold")
+        while size > 12 and f.measure(text) > maxw:
+            size -= 1
+            f.configure(size=size)
+        self.lb_lan.config(font=(self.mono, size, "bold"))
+
+    # ------------------------------------------------------------------ 布局
+    def _build(self) -> None:
+        tk = self.tk
+        root = self.root
+        mono = self.mono
+        p = self.px
+
+        wrap = tk.Frame(root, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=p(30), pady=p(16))
+
+        # ---- 顶端
+        top = tk.Frame(wrap, bg=BG)
+        top.pack(fill="x")
+        self.dot = tk.Canvas(top, width=p(12), height=p(12), bg=BG, highlightthickness=0, bd=0)
+        self.dot.pack(side="left", pady=(p(6), 0))
+        self.dot_id = self.dot.create_oval(p(2), p(2), p(11), p(11), fill=DIM, outline="")
+        tk.Label(top, text=APP_NAME, bg=BG, fg=TEXT, font=(F_UI, 17, "bold")).pack(side="left", padx=(p(9), 0))
+        tk.Label(top, text=f"v{VERSION}", bg=BG, fg=DIM, font=(F_UI, 10)).pack(side="right", pady=(p(6), 0))
+
+        # ---- 地址卡
+        tk.Label(wrap, text="WEB CONSOLE", bg=BG, fg=DIM, font=(F_UI, 9)).pack(anchor="w", pady=(p(14), p(4)))
+
+        box = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        box.pack(fill="x")
+        self.lb_lan = tk.Label(box, text="connecting…", bg=CARD, fg=TEXT,
+                               font=(mono, 22, "bold"), anchor="w", cursor="hand2")
+        self.lb_lan.pack(fill="x", padx=p(20), pady=(p(12), 0))
+        self.lb_lan.bind("<Button-1>", lambda e: self.copy_url(self.lan_url))
+
+        row = tk.Frame(box, bg=CARD)
+        row.pack(fill="x", padx=p(20), pady=(p(2), p(10)))
+        self.lb_local = tk.Label(row, text=f"本机  http://127.0.0.1:{PORT}", bg=CARD, fg=MUTED,
+                                 font=(mono, 11), anchor="w", cursor="hand2")
+        self.lb_local.pack(side="left")
+        self.lb_local.bind("<Button-1>", lambda e: self.copy_url(self.local_url))
+        self.lb_hint = tk.Label(row, text="点地址即复制", bg=CARD, fg=DIM, font=(F_UI, 9))
+        self.lb_hint.pack(side="right")
+
+        # ---- 配对码卡
+        tk.Label(wrap, text="PAIR CODE", bg=BG, fg=DIM, font=(F_UI, 9)).pack(anchor="w", pady=(p(14), p(4)))
+        pcard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        pcard.pack(fill="x")
+
+        pt = tk.Frame(pcard, bg=CARD)
+        pt.pack(fill="x", padx=p(20), pady=(p(10), 0))
+        tk.Label(pt, text="设备上输这 6 位", bg=CARD, fg=MUTED, font=(F_UI, 10)).pack(side="left")
+        self.lb_left = tk.Label(pt, text="", bg=CARD, fg=MUTED, font=(F_UI, 10))
+        self.lb_left.pack(side="right")
+
+        self.lb_code = tk.Label(pcard, text="— — —", bg=CARD, fg=GREEN,
+                                font=(mono, 36, "bold"), anchor="w")
+        self.lb_code.pack(fill="x", padx=p(20), pady=(0, p(8)))
+
+        # ---- 设备
+        dnote = tk.Frame(wrap, bg=BG)
+        dnote.pack(fill="x", pady=(p(12), p(4)))
+        tk.Label(dnote, text="DEVICES", bg=BG, fg=DIM, font=(F_UI, 9)).pack(side="left")
+        self.lb_dev_n = tk.Label(dnote, text="", bg=BG, fg=MUTED, font=(F_UI, 9))
+        self.lb_dev_n.pack(side="right")
+
+        devcard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        devcard.pack(fill="x")
+        self.dev_body = tk.Frame(devcard, bg=CARD)
+        self.dev_body.pack(fill="x", padx=p(20), pady=p(10))
+
+        # ---- 按钮
+        brow = tk.Frame(wrap, bg=BG)
+        brow.pack(fill="x", pady=(p(16), 0))
+        self._button(brow, "在浏览器打开", self.do_open_browser, primary=True).pack(side="left")
+        self._button(brow, "独立窗口打开", self.do_open_window).pack(side="left", padx=p(10))
+        self._button(brow, "换配对码", self.do_rotate).pack(side="left")
+
+        # ---- 底部
+        self.lb_foot = tk.Label(wrap, text="", bg=BG, fg=DIM, font=(F_UI, 9), anchor="w")
+        self.lb_foot.pack(fill="x", pady=(p(16), 0))
+
+    def _button(self, parent, text, cmd, primary=False):
+        tk = self.tk
+        p = self.px
+        bg = BLUE if primary else CARD2
+        fg = "#ffffff" if primary else TEXT
+        hover = BLUE_HI if primary else "#242430"
+        b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
+                      activebackground=hover, activeforeground=fg,
+                      font=(F_UI, 10, "bold" if primary else "normal"),
+                      relief="flat", bd=0, padx=p(20), pady=p(9), cursor="hand2",
+                      highlightthickness=0)
+        b.bind("<Enter>", lambda e: b.config(bg=hover))
+        b.bind("<Leave>", lambda e: b.config(bg=bg))
+        return b
+
+    # ------------------------------------------------------------------ 动作
+    def copy_url(self, url: str) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            self.lb_hint.config(text=f"已复制 {url}", fg=GREEN)
+            self.root.after(2600, lambda: self.lb_hint.config(text="点地址即复制", fg=DIM))
+        except Exception:
+            self.lb_hint.config(text="复制失败，请手动选中", fg=RED)
+
+    def do_open_browser(self) -> None:
+        webbrowser.open(self.local_url)
+
+    def do_open_window(self) -> None:
+        if not open_edge_app(self.local_url):
+            webbrowser.open(self.local_url)
+
+    def do_rotate(self) -> None:
+        if self._rot_busy:
+            return
+        self._rot_busy = True
+        self.lb_hint.config(text="正在换码…", fg=MUTED)
+        res = http_post("/pair/rotate")
+        self._rot_busy = False
+        if res is None:
+            self.lb_hint.config(text="换码失败：服务没响应", fg=RED)
+        else:
+            self.refresh_once()
+
+    def on_close(self) -> None:
+        """点 × 只最小化到任务栏，不退出。
+
+        退出只有一个入口：托盘图标右键 → 退出。
+        这样"关掉窗口"不会误杀后台服务，设备那边也不会突然掉线。
+        """
+        if self.tray is not None and not self.quitting:
+            self.root.iconify()
+            if not self._hid_hint:
+                self._hid_hint = True
+                try:
+                    self.tray.notify("已最小化到任务栏。退出：右键托盘图标 → 退出。", APP_NAME)
+                except Exception:
+                    pass          # 气泡提示失败无所谓，行为本身不变
+            return
+        # 托盘没起来时不能把用户锁在外面：这种极端情况才允许 × 直接退出
+        self.quit_app()
+
+    def show_window(self, icon=None, item=None) -> None:
+        try:
+            self.root.deiconify()      # iconify 与 withdraw 都能还原
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def quit_app(self, icon=None, item=None) -> None:
+        """托盘菜单"退出"：真的关服务、关窗口、结束进程。
+
+        注意 Tk 只能在主线程操作 —— 托盘回调跑在 pystray 的线程里，
+        直接 destroy 会抛 TclError（窗口关不掉、服务还在跑），所以用 after(0)
+        把销毁动作丢回主线程；再用一个定时器兜底，保证一定退出。
+        """
+        if self.quitting:
+            return
+        self.quitting = True
+        try:
+            if self.tray is not None:
+                self.tray.stop()
+        except Exception:
+            pass
+        try:
+            self.root.after(0, self.root.destroy)
+        except Exception:
+            pass
+        threading.Timer(0.8, lambda: os._exit(0)).start()
+
+    # ------------------------------------------------------------------ 刷新
+    def refresh(self) -> None:
+        if self.quitting:
+            return
+        self.refresh_once()
+        self.root.after(1000, self.refresh)
+
+    def refresh_once(self) -> None:
+        local = http_json("/local")
+        pair = http_json("/pair/code")
+
+        online = local is not None
+        self.dot.itemconfig(self.dot_id, fill=GREEN if online else RED)
+
+        if local:
+            url = local.get("url") or self.lan_url
+            if url != self.lan_url or self.lb_lan.cget("text") != url:
+                self.lan_url = url
+                self.lb_lan.config(text=url, fg=TEXT)
+                self._fit_lan()
+            ip = local.get("ip") or "?"
+            self.lb_foot.config(text=f"● 服务在线 · {ip}:{PORT} · 设备发现 UDP 8790 · 每秒刷新")
+        else:
+            self.lb_lan.config(text="桥接服务未响应", fg=RED, font=(self.mono, 18, "bold"))
+            self.lb_foot.config(text="● 服务离线 · 正在重连；若持续，检查 8788 端口是否被占用")
+
+        if pair:
+            code = str(pair.get("code") or "")
+            locked = bool(pair.get("locked"))
+            self.lb_code.config(text=f"{code[:3]} {code[3:]}" if code else "— — —",
+                                fg=(AMBER if locked else GREEN) if code else DIM)
+
+            left = int(pair.get("left") or 0)
+            mm, ss = divmod(max(left, 0), 60)
+            self.lb_left.config(
+                text="输错过多，已锁定" if locked else f"{mm:02d}:{ss:02d} 后自动换",
+                fg=RED if locked else (AMBER if left < 60 else MUTED),
+            )
+
+            devs = pair.get("devices") or []
+            self.lb_dev_n.config(text=f"{len(devs)} 台已配对" if devs else "还没有设备")
+            self._render_devices(devs)
+        else:
+            self.lb_code.config(text="— — —", fg=DIM)
+            self.lb_left.config(text="", fg=MUTED)
+            self.lb_dev_n.config(text="")
+            self._render_devices([])
+
+    def _render_devices(self, devs: list[dict[str, Any]]) -> None:
+        tk = self.tk
+        mono = self.mono
+        p = self.px
+        for w in self.dev_body.winfo_children():
+            w.destroy()
+
+        if not devs:
+            tk.Label(self.dev_body, text="设备输码成功后，这里会显示它的 IP",
+                     bg=CARD, fg=DIM, font=(F_UI, 10), anchor="w").pack(fill="x")
+            return
+
+        for d in devs[:3]:
+            row = tk.Frame(self.dev_body, bg=CARD)
+            row.pack(fill="x", pady=p(2))
+            on = bool(d.get("online"))
+            dot = tk.Canvas(row, width=p(10), height=p(10), bg=CARD, highlightthickness=0, bd=0)
+            dot.pack(side="left", pady=(p(5), 0))
+            dot.create_oval(p(1), p(1), p(9), p(9), fill=GREEN if on else DIM, outline="")
+
+            tk.Label(row, text=(d.get("name") or "device")[:22], bg=CARD, fg=TEXT,
+                     font=(F_UI, 10), anchor="w").pack(side="left", padx=(p(8), 0))
+
+            host = d.get("host") or "?"
+            port = d.get("port")
+            tk.Label(row, text=f"{host}:{port}" if port else str(host), bg=CARD, fg=MUTED,
+                     font=(mono, 10)).pack(side="right")
+            tk.Label(row, text="online" if on else "offline", bg=CARD,
+                     fg=GREEN if on else DIM, font=(F_UI, 9)).pack(side="right", padx=(0, p(12)))
+
+        if len(devs) > 3:
+            tk.Label(self.dev_body, text=f"还有 {len(devs) - 3} 台（网页 Devices 页看全）",
+                     bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w").pack(fill="x", pady=(p(4), 0))
+
+
+# ---------------------------------------------------------------------------
+def _bring_existing_window() -> bool:
+    """把已经在跑的那个实例的窗口还原到前台（可能是最小化/托盘状态）。"""
+    try:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.FindWindowW.restype = ctypes.c_void_p
+        u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        hwnd = u.FindWindowW(None, f"{APP_NAME} · 127.0.0.1:{PORT}")
+        if not hwnd:
+            return False
+        u.ShowWindow(hwnd, 9)                     # SW_RESTORE：最小化也能还原
+        if not u.SetForegroundWindow(hwnd):
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p),
+                            ("dwFlags", ctypes.c_uint), ("uCount", ctypes.c_uint),
+                            ("dwTimeout", ctypes.c_uint)]
+            fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 3 | 12, 3, 0)
+            u.FlashWindowEx(ctypes.byref(fi))     # 抢不到前台就闪任务栏按钮
+        return True
+    except Exception:
+        return False
+
+
+_MUTEX = None          # 全局持有：一旦被回收，互斥体就释放了
+
+
+def claim_single_instance() -> bool:
+    """False = 已有实例在跑（已尝试把它唤到前台），本进程应直接退出。
+
+    没有它的话：点 × 最小化到托盘后再双击 exe，会多出一个窗口和一个托盘图标，
+    到时候"退出"只关掉其中一个，剩下的还在后台占着 8788。
+    """
+    global _MUTEX
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = ctypes.c_void_p
+        k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        _MUTEX = k.CreateMutexW(None, 0, "Global\\AgentDeck.App")
+        if ctypes.get_last_error() == 183:        # ERROR_ALREADY_EXISTS
+            _bring_existing_window()
+            return False
+    except Exception:
+        pass                                      # 拿不到锁就放行，别把程序挡死
+    return True
+
+
+# ---------------------------------------------------------------------------
+def start_tray(app: AgentDeckApp) -> None:
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((9, 9, 55, 55), outline=(59, 130, 246, 255), width=7)
+        d.ellipse((28, 28, 36, 36), fill=(59, 130, 246, 255))
+
+        menu = pystray.Menu(
+            pystray.MenuItem("显示窗口", app.show_window, default=True),
+            pystray.MenuItem("在浏览器中打开", lambda i, it: app.do_open_browser()),
+            pystray.MenuItem("换配对码", lambda i, it: app.do_rotate()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出", app.quit_app),
+        )
+        app.tray = pystray.Icon("agentdeck", img, APP_NAME, menu)
+        threading.Thread(target=app.tray.run, name="tray", daemon=True).start()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        app.tray = None
+
+
+def main() -> int:
+    if not claim_single_instance():
+        print("[app] 已有实例在运行，已把它唤到前台；本进程退出", flush=True)
+        return 0
+
+    if not bridge_alive():
+        threading.Thread(target=run_bridge, name="bridge", daemon=True).start()
+        for _ in range(60):
+            if bridge_alive(0.3):
+                break
+            time.sleep(0.1)
+        else:
+            print("[warn] 桥接服务没起来，窗口会显示离线；看 app.log", flush=True)
+
+    app = AgentDeckApp()
+    start_tray(app)
+    app.root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

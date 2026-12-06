@@ -1,0 +1,168 @@
+#include "proto.h"
+
+#include <ArduinoJson.h>
+
+#include "net.h"
+
+// 只保留 ASCII 可打印字符：字体没有 CJK 字形，混进去就是一堆方块。
+// 设计上《全英文界面》，非 ASCII 一律降级成 '·'。
+// 拷字符串：整字拷贝 UTF-8，别把汉字劈成半个
+//
+// 早先这里是 copy_ascii，把所有非 ASCII 字节换成 '.'，
+// 结果中文标题到屏上变成一串点——任务页等于废了。
+// 现在按 UTF-8 序列长度整体搬，放不下就整个字丢掉（宁可少一个字，不留乱码）。
+static bool utf8_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
+
+static void copy_utf8(char *dst, size_t cap, const char *src) {
+  if (!dst || cap == 0) return;
+  size_t i = 0;
+  dst[0] = '\0';
+  if (!src) return;
+
+  const unsigned char *p = (const unsigned char *)src;
+  while (*p) {
+    unsigned char c = *p;
+
+    if (c < 0x80) {
+      if (i + 2 > cap) break;
+      dst[i++] = (c >= 0x20 && c != 0x7F) ? (char)c : ' ';   // 换行/控制符压成空格
+      p++;
+      continue;
+    }
+
+    size_t len;
+    if ((c & 0xE0) == 0xC0)      len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    else { p++; continue; }                                  // 非法首字节，丢掉
+
+    bool ok = true;
+    for (size_t k = 1; k < len; k++) {
+      if (!utf8_cont(p[k])) { ok = false; break; }
+    }
+    if (!ok) { p++; continue; }                              // 残缺序列，丢掉
+
+    if (i + len + 1 > cap) break;                            // 放不下整个字
+    memcpy(dst + i, p, len);
+    i += len;
+    p += len;
+  }
+  dst[i] = '\0';
+}
+
+bool proto_feed(const char *line, Buddy *m) {
+  if (!line || !m) return false;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, line);
+  if (err) return false;
+
+  const char *type = doc["t"] | "";
+
+  // 详情帧：一次性，只带被点开的那一条会话（完整 detail），不是每帧都发。
+  // 设备点一下 → /api/state 的响应里说"我要看 sid=xxx" → 电脑下一帧回这个。
+  if (strcmp(type, "dt") == 0) {
+    copy_utf8(m->d_sid,    sizeof(m->d_sid),    doc["sid"] | "");
+    copy_utf8(m->d_label,  sizeof(m->d_label),  doc["l"] | "");
+    copy_utf8(m->d_action, sizeof(m->d_action), doc["a"] | "");
+    copy_utf8(m->d_status, sizeof(m->d_status), doc["s"] | "");
+    copy_utf8(m->d_text,   sizeof(m->d_text),   doc["d"] | "");
+    copy_utf8(m->d_model,  sizeof(m->d_model),  doc["m"] | "");
+    copy_utf8(m->d_note,   sizeof(m->d_note),   doc["x"] | "");
+    m->d_step    = (uint16_t)(doc["n"] | 0);
+    m->d_elapsed = (uint32_t)(doc["e"] | 0);
+    m->d_on      = true;
+    m->d_seq++;
+    m->last_rx   = millis();
+    return true;
+  }
+
+  // hb = 心跳。它和 st 是同一个东西（bridge 的 MACHINE.wire() 换个 t 而已），
+  // 只是电脑空闲时每 5 秒发一次，用来告诉设备"我还活着"。以前这里只认 st，
+  // 于是电脑一闲下来屏就冻结在最后一帧、顶栏掉成 OFFLINE —— 明明一切正常。
+  if (strcmp(type, "st") != 0 && strcmp(type, "hb") != 0) return false;
+
+  // 电脑捎来的天气地点（`wx`）。设备只在电脑安静下来之后才用它去取天气，
+  // 见 net.cpp 的 wx_tick()。地点没变时 net_set_location() 什么都不做，不写 NVS。
+  JsonObject wx = doc["wx"];
+  if (!wx.isNull()) {
+    net_set_location(wx["la"] | 0.0f, wx["lo"] | 0.0f, wx["c"] | "");
+  }
+
+  JsonArray arr = doc["s"];
+  if (arr.isNull()) return false;
+
+  uint8_t needs = 0, errs = 0, n = 0;
+
+  for (JsonObject it : arr) {
+    uint8_t st = state_from(it["s"] | "");
+    if (st == BS_WAIT) needs++;
+    if (st == BS_ERR)  errs++;
+
+    if (n < BUDDY_MAX_SESSIONS) {
+      Session &d = m->s[n];
+      copy_utf8(d.sid,    sizeof(d.sid),    it["si"] | "");
+      copy_utf8(d.agent,  sizeof(d.agent),  it["ag"] | "");
+      copy_utf8(d.label,  sizeof(d.label),  it["l"] | "?");
+      copy_utf8(d.action, sizeof(d.action), it["a"] | "");
+      copy_utf8(d.detail, sizeof(d.detail), it["d"] | "");
+      copy_utf8(d.model,  sizeof(d.model),  it["m"] | "");
+      d.st      = st;
+      d.steps   = (uint16_t)(it["n"] | 0);
+      d.elapsed = (uint32_t)(it["e"] | 0);
+      n++;
+    }
+  }
+
+  m->shown   = n;
+  m->total   = (uint8_t)arr.size();
+  m->needs   = needs;
+  m->errs    = errs;
+  m->seq     = (uint32_t)(doc["q"] | 0);
+  m->last_rx = millis();
+
+  // 配额：可选字段。没有就保留上一轮，避免老 bridge 把屏幕刷成空白。
+  JsonArray qa = doc["qu"];
+  if (!qa.isNull()) {
+    uint8_t k = 0;
+    for (JsonObject it : qa) {
+      if (k >= BUDDY_MAX_QUOTA) break;
+      Quota &q = m->q[k];
+      copy_utf8(q.name,  sizeof(q.name),  it["n"] | "?");
+      copy_utf8(q.value, sizeof(q.value), it["v"] | "-");
+      copy_utf8(q.sub,   sizeof(q.sub),   it["s"] | "");
+      q.pct = (int8_t)(it["p"] | -1);
+      if (q.pct > 100) q.pct = 100;
+      if (q.pct < -1)  q.pct = -1;
+      k++;
+    }
+    m->qn = k;
+  }
+
+  // 走势线打点：15 秒一个。没满之前往后追加（线从左往右长出来），满了整体左移。
+  // 和 bridge/quota.py 的 tick() 是同一套规则，网页预览才不会和真机长得不一样。
+  uint32_t now = millis();
+  if (m->hist_n == 0 || now - m->hist_at >= BUDDY_HIST_MS) {
+    if (m->hist_n < BUDDY_HIST_N) {
+      for (int k = 0; k < BUDDY_MAX_QUOTA; k++)
+        m->hist[k][m->hist_n] = (k < m->qn) ? m->q[k].pct : -1;
+      m->hist_n++;
+    } else {
+      for (int k = 0; k < BUDDY_MAX_QUOTA; k++) {
+        memmove(&m->hist[k][0], &m->hist[k][1], BUDDY_HIST_N - 1);
+        m->hist[k][BUDDY_HIST_N - 1] = (k < m->qn) ? m->q[k].pct : -1;
+      }
+    }
+    m->hist_at = now;
+  }
+
+  // 聚合态：有需要确认的优先，其次出错，否则取第一个会话。
+  // 一条会话都没有的时候是 IDLE 而不是 OFF：OFFLINE 只表示"帧断了"，
+  // 这件事由 ui_tick 用 last_rx 超时判定，不能因为电脑闲着没事干就说设备掉线。
+  if (needs)                     m->agg = BS_WAIT;
+  else if (errs)                 m->agg = BS_ERR;
+  else if (n == 0)               m->agg = BS_IDLE;
+  else                           m->agg = m->s[0].st;
+
+  return true;
+}
