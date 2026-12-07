@@ -12,6 +12,12 @@ firmware/.pio/
 .pio/
 .pio-core-c3/
 firmware/.pio-core-c3/
+# custom_sdkconfig 触发的 hybrid 编译产物，不是源码
+firmware/managed_components/
+firmware/.dummy/
+firmware/CMakeLists.txt
+firmware/dependencies.lock
+firmware/sdkconfig.*
 
 # ---- 生成物：中文字模 ----
 # firmware/src/fonts/*.c 由 firmware/tools/gen_cjk_font.py 从 Windows 系统字体

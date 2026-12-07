@@ -39,10 +39,11 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
+import day_stats
 import device
 import dsh_tasks
 import pairhost
@@ -116,12 +117,19 @@ def fw_info() -> tuple[str, str]:
         _FW["url"] = f"http://{lan_ip()}:{ARGS.http_port}/fw.bin"
     return _FW["url"], _FW["stamp"]
 
-# 打包后：exe 同目录若放了 virtual_screen.html，优先用它。
-# 这样改界面不用重新打包，也方便临时换一份皮肤。
+# 打包后找 virtual_screen.html 的顺序：
+#   1) exe 同目录（方便改预览不重打包）
+#   2) PyInstaller 解出来的 _MEIPASS（onedir 的 _internal）
+# 开发态走上面的 HERE，不动。
 if getattr(sys, "frozen", False):
-    _ext = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "virtual_screen.html")
-    if os.path.exists(_ext):
-        SCREEN_HTML = _ext
+    _cands = [
+        os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "virtual_screen.html"),
+        os.path.join(getattr(sys, "_MEIPASS", ""), "virtual_screen.html"),
+    ]
+    for _p in _cands:
+        if _p and os.path.isfile(_p):
+            SCREEN_HTML = _p
+            break
 
 # 状态取值必须与固件 ui.cpp 的枚举一致
 S_IDLE, S_THINK, S_WORK, S_WAIT, S_DONE, S_ERR, S_OFF, S_STALE = (
@@ -129,19 +137,26 @@ S_IDLE, S_THINK, S_WORK, S_WAIT, S_DONE, S_ERR, S_OFF, S_STALE = (
 
 URGENCY = {S_ERR: 5, S_WAIT: 4, S_WORK: 3, S_THINK: 2, S_STALE: 2, S_DONE: 1, S_IDLE: 0, S_OFF: 0}
 
-WAIT_AFTER = 3.0       # 工具发起后多久判定"在等我"
-WAIT_GIVEUP = 30.0     # 超过这个时长当作长命令，撤销"等我"判定
-STALE_SESSION = 45.0   # 单个会话多久没事件算 stale（大于 WAIT_GIVEUP，避免误伤长命令）
+# NEEDS YOU 不再靠"工具发了 3~30 秒没回"猜：长 npm/build 会误报，真弹窗拖过 30s
+# 又会退回 work、再变 stale→屏上写成 OFFLINE。改成只认 beforeShell/MCP 闸门事件，
+# 工具真正开跑（preToolUse / after*）再清掉。
+STALE_SESSION = 45.0   # 单个会话多久没事件算 stale（working/thinking）
 STALE_AFTER = 1800.0   # 30 分钟无事件的已收尾会话从列表移除
 MAX_SESSIONS = 5       # 屏幕最多显示 5 个会话
 
 # 列表帧里的 detail 只发 40 字符（屏上就一行），但详情页要显示原文。
-# 所以状态机内部多留一些，按固件 BUDDY_DETAIL_TEXT（180）的预算截。
+# 状态机内部多留一些；详情页改成 console 日志后，整段正文预算见 DETAIL_LOG_CHARS。
 DETAIL_KEEP = 170
+# console 可滚动：推最近 24 行；本机多留 40。跟固件 BUDDY_DETAIL_TEXT / LOG_N 对齐。
+LOG_LINES = 24
+LOG_LINE_KEEP = 52
+DETAIL_LOG_CHARS = 1400
+LOG_KEEP = 40
 
 # 离线时钟页的天气地点：电脑在每帧里捎给设备，设备自己按坐标去取天气。
 # 不用 IP 定位——这台机器的出口 IP 在香港，ip-api 会把它定位成 Kwai Chung。
-WX = {"lat": 31.22, "lon": 121.46, "city": "Shanghai"}
+# 离线时钟页天气坐标：跟用户常住地走，不是设备 IP 定位（出口常在香港会定错）。
+WX = {"lat": 24.48, "lon": 118.09, "city": "Xiamen"}
 
 
 def _clip(s: Any, n: int) -> str:
@@ -158,6 +173,100 @@ def _basename(p: Any) -> str:
         return os.path.basename(str(p).replace("\\", "/").rstrip("/"))
     except Exception:
         return str(p)
+
+
+# 列表标题预算：wire() 里 label 截 20，这里多留一点给详情页。
+TITLE_KEEP = 40
+# composer 元数据会改，缓存别太久；也别每个 hook 都开一次 sqlite。
+_COMPOSER_META_TTL = 30.0
+_composer_meta_cache: dict[str, tuple[dict, float]] = {}
+
+
+def _cursor_composer_meta(sid: str) -> dict:
+    """读 Cursor 会话头：侧栏名 + 是不是子 agent。
+
+    子 agent（Task 工具拉起来的 general-purpose 等）有自己的 composerId 和 name，
+    侧栏里找不到那一行——hooks 却照样打事件，屏上就会冒出"Store monthly metrics
+    memory"这种幽灵会话。发现有 parentComposerId 就归并到父会话。
+
+    来源（Cursor 3.x，本机实测）：
+      User/globalStorage/state.vscdb → composerHeaders
+      回退 name：cursorDiskKV 键 composerData:<id>
+    """
+    empty = {"name": "", "parent": "", "subagent": False}
+    if not sid or sid == "default":
+        return dict(empty)
+    now = time.time()
+    hit = _composer_meta_cache.get(sid)
+    if hit and now - hit[1] < _COMPOSER_META_TTL:
+        return dict(hit[0])
+
+    meta = dict(empty)
+    try:
+        root = quota._cursor_data_dir()
+    except Exception:
+        root = os.path.expandvars(r"%APPDATA%\Cursor")
+    db = os.path.join(root, "User", "globalStorage", "state.vscdb")
+    if not os.path.isfile(db):
+        return meta
+
+    try:
+        import sqlite3
+        # 短 id（wire 只留 8 位）也要能对上完整 composerId
+        like = sid if len(sid) >= 32 else (sid + "%")
+        con = sqlite3.connect(
+            "file:%s?mode=ro&immutable=1" % db.replace("\\", "/"),
+            uri=True, timeout=2,
+        )
+        try:
+            row = con.execute(
+                "select composerId, value from composerHeaders where composerId like ?",
+                (like,),
+            ).fetchone()
+            if row and row[1]:
+                raw = row[1]
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", "replace")
+                try:
+                    o = json.loads(raw) or {}
+                except Exception:
+                    o = {}
+                meta["name"] = str(o.get("name") or "").strip()
+                sub = o.get("subagentInfo") or {}
+                if isinstance(sub, dict) and sub.get("parentComposerId"):
+                    meta["subagent"] = True
+                    meta["parent"] = str(sub.get("parentComposerId") or "")
+                elif o.get("isBestOfNSubcomposer"):
+                    meta["subagent"] = True
+            if not meta["name"]:
+                # 完整 id 才能查 composerData；短 id 用 headers 里解析到的
+                full = row[0] if row else sid
+                crow = con.execute(
+                    "select value from cursorDiskKV where key=?",
+                    ("composerData:%s" % full,),
+                ).fetchone()
+                if crow and crow[0]:
+                    raw = crow[0]
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8", "replace")
+                    try:
+                        meta["name"] = str(
+                            (json.loads(raw) or {}).get("name") or ""
+                        ).strip()
+                    except Exception:
+                        pass
+        finally:
+            con.close()
+    except Exception:
+        return dict(hit[0]) if hit else meta
+
+    meta["name"] = _clip(meta["name"], TITLE_KEEP)
+    _composer_meta_cache[sid] = (dict(meta), now)
+    return meta
+
+
+def _cursor_composer_name(sid: str) -> str:
+    return _cursor_composer_meta(sid).get("name") or ""
 
 
 def _as_dict(v: Any) -> dict:
@@ -225,6 +334,9 @@ def short_model(m: str) -> str:
 class Session:
     sid: str
     project: str = "agent"
+    # 会话名：Cursor composerHeaders/composerData 的 name。空则退回 project。
+    title: str = ""
+    title_at: float = 0.0
     model: str = ""
     status: str = S_IDLE
     action: str = ""
@@ -238,6 +350,41 @@ class Session:
     last_event: float = 0.0
     first_seen: float = 0.0
     label: str = ""
+    # 详情页 console：一行一条过程，最新在下。不是给列表用的。
+    logs: list = field(default_factory=list)
+
+    def log(self, kind: str, text: str = "") -> None:
+        """追加一条 console 行。满了丢最旧的。"""
+        hhmm = time.strftime("%H:%M")
+        kind = _clip((kind or "").upper(), 10)
+        body = _clip(text or "", LOG_LINE_KEEP)
+        line = f"{hhmm}  {kind}" + (f"  {body}" if body else "")
+        self.logs.append(line)
+        if len(self.logs) > LOG_KEEP:
+            del self.logs[:-LOG_KEEP]
+
+    def console_text(self) -> str:
+        """点开详情时推给设备的正文：最后 LOG_LINES 行，换行拼接。"""
+        lines = self.logs[-LOG_LINES:] if self.logs else []
+        if not lines:
+            # 还没记过日志：至少把当前动作摊成一行，别让详情页空白
+            kind = self.action or self.eff_status().upper()
+            body = self.detail or ""
+            if kind or body:
+                lines = [f"{time.strftime('%H:%M')}  {_clip(kind, 10)}"
+                         + (f"  {_clip(body, LOG_LINE_KEEP)}" if body else "")]
+        text = "\n".join(lines)
+        return text[:DETAIL_LOG_CHARS]
+
+    def ensure_title(self, force: bool = False) -> None:
+        # 允许定期刷新：用户在侧栏改名后，列表别一直显示旧名
+        if (not force and self.title
+                and time.time() - self.title_at < _COMPOSER_META_TTL):
+            return
+        name = _cursor_composer_name(self.sid)
+        if name:
+            self.title = name
+            self.title_at = time.time()
 
     def elapsed(self) -> int:
         if self.frozen is not None:
@@ -247,12 +394,10 @@ class Session:
         return max(0, int(time.time() - self.run_start))
 
     def eff_status(self) -> str:
-        """叠加 pending 的等待推断、以及数据过期。"""
-        if self.status == S_WORK and self.pending_at and self.pending_kind in ("SHELL", "MCP"):
-            # 只有 shell / MCP 会弹审批；读文件、改文件是自动执行的，不参与推断
-            gap = time.time() - self.pending_at
-            if WAIT_AFTER <= gap <= WAIT_GIVEUP:
-                return S_WAIT
+        """WAIT 以 status 为准（beforeShell/MCP 写入）；过期的 work/think 标 stale。"""
+        # 审批态本身就表示"卡在弹窗"，别 45s 无事件就改成 stale——用户可能还在读命令。
+        if self.status == S_WAIT:
+            return S_WAIT
         if self.status in (S_WORK, S_THINK) and time.time() - self.last_event > STALE_SESSION:
             return S_STALE
         return self.status
@@ -271,8 +416,18 @@ class Machine:
         self.sessions: dict[str, Session] = {}
         self.seq = 0
 
+    def _canonical_sid(self, raw_sid: str) -> str:
+        """子 agent 的 composerId 归并到父会话，避免屏上冒出侧栏没有的幽灵行。"""
+        sid = raw_sid or "default"
+        meta = _cursor_composer_meta(sid)
+        parent = meta.get("parent") or ""
+        if meta.get("subagent") and parent:
+            return parent
+        return sid
+
     def _session(self, ev: dict) -> Session:
-        sid = ev.get("conversation_id") or ev.get("session_id") or "default"
+        raw = ev.get("conversation_id") or ev.get("session_id") or "default"
+        sid = self._canonical_sid(raw)
         s = self.sessions.get(sid)
         if s is None:
             roots = ev.get("workspace_roots") or []
@@ -283,6 +438,8 @@ class Machine:
             roots = ev.get("workspace_roots") or []
             if isinstance(roots, list) and roots:
                 s.project = _basename(roots[0]) or s.project
+        # hooks 不带会话名；每次事件顺手从本机 composerHeaders 对齐侧栏名
+        s.ensure_title()
         return s
 
     def on_event(self, ev: dict) -> None:
@@ -303,6 +460,8 @@ class Machine:
             s.status = S_IDLE
             s.action, s.detail, s.note = "", "", ""
             s.step, s.run_start, s.frozen = 0, None, None
+            s.logs.clear()
+            s.log("START")
             s.clear_pending()
             return
 
@@ -312,7 +471,10 @@ class Machine:
             s.status = S_THINK
             s.action = "PROMPT"
             s.detail = _clip(ev.get("prompt", ""), DETAIL_KEEP)
+            # 标题跟 Cursor 侧栏走，不拿 prompt 冒充；这里顺手刷一次库里的 name
+            s.ensure_title(force=True)
             s.note = ""
+            s.log("PROMPT", s.detail)
             s.clear_pending()
             return
 
@@ -322,24 +484,40 @@ class Machine:
             s.status = S_THINK
             s.action = "THINKING" if name == "afterAgentThought" else "RESPONDING"
             s.detail = _clip(ev.get("text", ""), DETAIL_KEEP)
+            # THINK/RESPOND 正文太长也太碎：console 只记动作，详情仍保留原文给列表第二行
+            s.log("THINK" if name == "afterAgentThought" else "REPLY")
             s.clear_pending()
             return
 
-        if name in ("preToolUse", "beforeShellExecution", "beforeMCPExecution"):
+        # 审批闸门：Cursor 弹窗出现前就会打到这里。stdout 回 {}，不改原生审批；
+        # 状态直接写成 WAIT，等 preToolUse / after* 证明已经放行再回到 work。
+        if name in ("beforeShellExecution", "beforeMCPExecution"):
             if s.run_start is None:
                 s.run_start, s.frozen = time.time(), None
-            s.status = S_WORK
-            if "beforeShellExecution" in name:
+            if name == "beforeShellExecution":
                 kind, detail = "SHELL", _clip(ev.get("command", ""), DETAIL_KEEP)
-            elif "beforeMCPExecution" in name:
-                kind, detail = "MCP", _clip(ev.get("tool_name"), 40)
             else:
-                kind, detail = describe_tool(ev.get("tool_name") or "", ev.get("tool_input"))
+                kind, detail = "MCP", _clip(ev.get("tool_name"), 40)
+            s.status = S_WAIT
             s.action, s.detail = kind, detail
             s.step += 1
             s.note = ""
+            s.log("ASK", detail)
             s.pending_at = time.time()
             s.pending_kind = kind
+            return
+
+        if name == "preToolUse":
+            if s.run_start is None:
+                s.run_start, s.frozen = time.time(), None
+            # 工具真正开跑（含用户刚点了允许）：清掉 NEEDS YOU
+            kind, detail = describe_tool(ev.get("tool_name") or "", ev.get("tool_input"))
+            s.status = S_WORK
+            s.action, s.detail = kind, detail
+            s.step += 1
+            s.note = ""
+            s.log(kind, detail)
+            s.clear_pending()
             return
 
         if name in ("postToolUse", "afterMCPExecution", "afterShellExecution", "postToolUseFailure"):
@@ -347,7 +525,12 @@ class Machine:
                 d = ev.get("duration")
                 s.action = "SHELL"
                 s.detail = _clip(ev.get("command", ""), DETAIL_KEEP) + (f"  {int(d) / 1000:.1f}s" if d else "")
-            s.note = "tool failed" if name == "postToolUseFailure" else ""
+                s.log("SHELL", s.detail)
+            if name == "postToolUseFailure":
+                s.note = "tool failed"
+                s.log("FAIL", _clip(ev.get("error_message") or "tool failed", LOG_LINE_KEEP))
+            else:
+                s.note = ""
             s.clear_pending()
             s.status = S_WORK
             return
@@ -359,6 +542,7 @@ class Machine:
             s.action = "EDIT"
             s.detail = _clip(_basename(ev.get("file_path")), 40)
             s.step += 1
+            s.log("EDIT", s.detail)
             s.clear_pending()
             return
 
@@ -366,12 +550,14 @@ class Machine:
             s.status = S_THINK
             s.action = "COMPACTING"
             s.detail = "context window"
+            s.log("COMPACT", "context window")
             return
 
         if name == "subagentStart":
             s.status = S_WORK
             s.action = "SUBAGENT"
             s.detail = _clip(ev.get("agent_name") or ev.get("description") or "", 40)
+            s.log("SUBAGENT", s.detail)
             return
 
         if name == "stop":
@@ -380,6 +566,8 @@ class Machine:
             # aborted 表示"上一轮被打断"，不是当前有故障：空闲时不摆动作词，免得读成报错
             s.action = {"completed": "COMPLETED", "error": "ERROR"}.get(st, "")
             s.detail = _clip(ev.get("error_message") or "", DETAIL_KEEP)
+            if s.action:
+                s.log(s.action, s.detail)
             s.clear_pending()
             if st != "aborted":
                 s.frozen = float(s.elapsed())
@@ -389,6 +577,7 @@ class Machine:
             s.status = S_IDLE
             s.action, s.detail = "SESSION END", _clip((ev.get("reason") or "").upper(), 20)
             s.step, s.run_start, s.frozen = 0, None, None
+            s.log("END", s.detail)
             s.clear_pending()
             return
 
@@ -397,19 +586,28 @@ class Machine:
         for sid, s in list(self.sessions.items()):
             if now - s.last_event > STALE_AFTER and s.status in (S_IDLE, S_DONE):
                 self.sessions.pop(sid, None)
+                continue
+            # 桥接重启前已经记进 sessions 的子 agent：侧栏没有，列表里也不该留
+            meta = _cursor_composer_meta(sid)
+            if meta.get("subagent"):
+                self.sessions.pop(sid, None)
 
     def snapshot(self) -> dict:
         with self._lock:
             items = sorted(self.sessions.values(), key=lambda s: s.first_seen)
-            # 同名项目加序号，方便多窗口区分
+            # 优先 Cursor 侧栏会话名；同名再加序号。没有才退回工作区目录名。
             seen: dict[str, int] = {}
             for s in items:
-                seen[s.project] = seen.get(s.project, 0) + 1
-                s.label = s.project if seen[s.project] == 1 else f"{s.project} {seen[s.project]}"
+                s.ensure_title()
+                base = s.title or s.project or "agent"
+                seen[base] = seen.get(base, 0) + 1
+                s.label = base if seen[base] == 1 else f"{base} {seen[base]}"
 
             rows = sorted(items, key=lambda s: (-URGENCY.get(s.eff_status(), 0), -s.last_event))[:MAX_SESSIONS]
             cur = [{
                 "label": s.label, "s": s.eff_status(), "a": s.action, "d": s.detail,
+                # dx：详情页 console 日志（多行）；列表第二行仍用截断后的 d。
+                "dx": s.console_text(),
                 "e": s.elapsed(), "n": s.step, "m": s.model, "x": s.note, "sid": s.sid[:8],
                 "ag": "cu", "_at": s.last_event,
             } for s in rows]
@@ -428,6 +626,14 @@ class Machine:
                 for r in merged:
                     if r.get("ag") == "cu":
                         r["d"] = f"CU · {r['d']}" if r["d"] else "CU"
+            # 今日统计：子 agent 不进 TASKS。屏上已归并到父会话，再各算一条会虚高
+            # （今天就因此从十几涨到 20）。secs/tools 跟父会话走即可。
+            day_rows = []
+            for r in merged:
+                if r.get("ag") == "cu" and _cursor_composer_meta(str(r.get("sid") or "")).get("subagent"):
+                    continue
+                day_rows.append(r)
+            day_stats.DAY.observe(day_rows)
             for r in merged:
                 r.pop("_at", None)
             sessions = merged
@@ -444,6 +650,7 @@ class Machine:
                 "errs": sum(1 for r in sessions if r["s"] == S_ERR),
                 "sessions": sessions,
                 "connected": bool(cur or sessions),
+                "day": day_stats.DAY.snapshot(),
             }
 
     def wire(self) -> dict:
@@ -462,6 +669,8 @@ class Machine:
                    "e": r["e"], "n": r["n"], "m": r["m"][:12], "x": r["x"][:24],
                    "ag": r.get("ag", "cu")} for r in d["sessions"]],
             "qu": quota.frame(),
+            # 今日统计：四卡数字，跟列表同帧推，固件不用另开定时器。
+            "ds": day_stats.DAY.frame(),
             # 离线时钟页的天气地点。每帧都带：设备只在变化时才写 NVS，
             # 所以重复发送没有代价，而这样桥接重启/换城市都能自愈。
             "wx": {"la": WX["lat"], "lo": WX["lon"], "c": WX["city"]},
@@ -476,26 +685,45 @@ class Machine:
     def detail(self, sid: str) -> Optional[dict]:
         """一帧 dt：设备点开的那条会话的完整内容（列表里只发 40 字符）。
 
-        找不到就返回 None —— 会话可能刚好被清掉了，那就不回，设备停在列表页。
+        找不到就返回 None —— 会话可能刚好被清掉了，那就不回；
+        设备端现在会先用列表第二行本地打开，所以丢帧也不会再是空白页。
         """
         sid = (sid or "").strip()
         if not sid:
             return None
         d = self.snapshot()
         for r in d["sessions"]:
-            if (r.get("sid") or "") == sid:
-                # dx 是"给详情页看的长文本"（WorkBuddy 那边没有命令可发，用上下文用量拼），
-                # 没有就用列表里的 d —— 它本身已经是 DETAIL_KEEP 长度。
-                return {
-                    "t": "dt", "sid": sid,
-                    "l": r["label"][:20], "s": r["s"], "a": r["a"][:10],
-                    "d": (r.get("dx") or r["d"])[:170], "m": r["m"][:12], "x": r["x"][:60],
-                    "n": r["n"], "e": r["e"],
-                }
+            rsid = (r.get("sid") or "").strip()
+            if not rsid:
+                continue
+            # 固件 BUDDY_SID_LEN=12、桥接常截到 8：两边谁短就按短的比
+            if rsid != sid and not rsid.startswith(sid) and not sid.startswith(rsid):
+                continue
+            # dx = console 日志（Cursor）或元数据多行（WB/DSH）
+            body = (r.get("dx") or r.get("d") or "").strip()
+            if not body:
+                body = (r.get("a") or "").strip() or "(no detail)"
+            return {
+                "t": "dt", "sid": rsid,
+                "l": r["label"][:20], "s": r["s"], "a": r["a"][:10],
+                "d": body[:DETAIL_LOG_CHARS], "m": r["m"][:12], "x": r["x"][:60],
+                "n": r["n"], "e": r["e"],
+            }
         return None
 
 
 MACHINE = Machine()
+
+# 启动时清掉今天名册里残留的子 agent 短 id（修复前已经写进 day_stats.json 的那些）。
+# 不在 observe 热路径里每秒扫一遍 composerHeaders，开机一次够了。
+try:
+    _dropped = day_stats.DAY.drop_matching(
+        lambda sid: bool(_cursor_composer_meta(sid).get("subagent"))
+    )
+    if _dropped:
+        print("[day_stats] dropped %d subagent sid(s) from today" % _dropped)
+except Exception as e:
+    print("[day_stats] scrub skipped: %s" % e)
 
 # 已配对设备（Windows 上是 %APPDATA%\AgentDeck\devices.json）
 STORE = TokenStore()
@@ -686,6 +914,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             except OSError:
                 return self._send(500, b'{"error":"virtual_screen.html missing"}')
+        # 虚拟屏品牌图标（Tasks/Quota 行徽章）
+        if path.startswith("/assets/") and ".." not in path:
+            name = os.path.basename(path)
+            if name.endswith(".png"):
+                for root in (
+                    os.path.join(HERE, "assets"),
+                    os.path.join(os.path.dirname(SCREEN_HTML), "assets"),
+                    os.path.join(getattr(sys, "_MEIPASS", ""), "assets"),
+                ):
+                    fp = os.path.join(root, name)
+                    if os.path.isfile(fp):
+                        with open(fp, "rb") as f:
+                            return self._send(200, f.read(), "image/png")
+                return self._send(404, b'{"error":"asset missing"}')
+
         if path == "/fw.bin":
             # 设备拿 HTTPClient 直接拉整包（约 4MB）。一次读进内存发出去：
             # 这点开销比流式发送 + Range 处理的复杂度划算得多。
@@ -955,11 +1198,11 @@ def main() -> int:
     ap.add_argument("--host", default=HOST)
     ap.add_argument("--http-port", type=int, default=PORT)
     ap.add_argument("--wx-lat", type=float, default=WX["lat"],
-                    help="离线时钟页的天气纬度（默认上海 31.22）")
+                    help="离线时钟页的天气纬度（默认厦门 24.48）")
     ap.add_argument("--wx-lon", type=float, default=WX["lon"],
-                    help="离线时钟页的天气经度（默认上海 121.46）")
+                    help="离线时钟页的天气经度（默认厦门 118.09）")
     ap.add_argument("--wx-city", default=WX["city"],
-                    help="屏上显示的天气城市名（默认 Shanghai）")
+                    help="屏上显示的天气城市名（默认 Xiamen）")
     ARGS = ap.parse_args()
 
     WX["lat"], WX["lon"], WX["city"] = ARGS.wx_lat, ARGS.wx_lon, ARGS.wx_city

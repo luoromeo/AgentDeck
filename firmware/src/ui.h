@@ -10,9 +10,10 @@
 #define UI_V_POMO      1
 #define UI_V_QUOTA     2
 #define UI_V_TASKS     3
-#define UI_V_DEVICES   4
-#define UI_V_SETTINGS  5
-#define UI_V_COUNT     6
+#define UI_V_STATS     4
+#define UI_V_DEVICES   5
+#define UI_V_SETTINGS  6
+#define UI_V_COUNT     7
 
 // 配对页不在滑动序列里：未配对时它就是唯一一屏
 #define UI_V_PAIR     9

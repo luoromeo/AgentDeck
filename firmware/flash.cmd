@@ -24,9 +24,9 @@ rem 上传就卡在 "Uploading stub flasher..." 然后再也不动。这两行�
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONUTF8=1"
 
-rem Prefer `python -m platformio`; fall back to a pio on PATH (e.g. pipx).
-set "PIO=python -m platformio"
-where python >nul 2>nul || set "PIO=pio"
+rem Prefer `pio` on PATH（见 build.cmd：避开系统 Python 3.14+）。
+set "PIO=pio"
+where pio >nul 2>nul || set "PIO=python -m platformio"
 
 cd /d "%~dp0.."
 echo [flash] env=%ENV% port=%~1

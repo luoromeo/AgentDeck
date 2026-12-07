@@ -17,9 +17,11 @@ if "%PLATFORMIO_CORE_DIR%"=="" set "PLATFORMIO_CORE_DIR=%USERPROFILE%\.pio-core-
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONUTF8=1"
 
-rem Prefer `python -m platformio`; fall back to a pio on PATH (e.g. pipx).
-set "PIO=python -m platformio"
-where python >nul 2>nul || set "PIO=pio"
+rem Prefer `pio` on PATH（uv tool / pipx 装的会绑到 3.10–3.13）。
+rem 系统默认若是 Python 3.14+，`python -m platformio` 会被 pioarduino
+rem 直接拒绝（只要 3.10–3.13），所以顺序反过来：先 pio，再退回 python -m。
+set "PIO=pio"
+where pio >nul 2>nul || set "PIO=python -m platformio"
 
 cd /d "%~dp0.."
 %PIO% run -d firmware -e amoled216 %*

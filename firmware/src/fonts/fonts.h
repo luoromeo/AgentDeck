@@ -7,9 +7,8 @@
 // 指向对应字号的中文字模，就能"拉丁按原样、中文自动回落"。
 //
 // 中文字模由 tools/gen_cjk_font.py 生成（GB2312 一级字库 3755 字 + 符号区，
-// 压缩存储），五种字号对应界面上实际用到的 12 / 14 / 16 / 18 / 20。
-// 14 与 18 是 2026-12 字号整体放大时补的：副标题提到 14、正文行提到 18 之后，
-// 带 · 或中文的字符串需要同号的回落字模，否则间隔点/汉字会静默消失。
+// 压缩存储），字号对应界面实际用到的 12 / 14 / 16 / 18 / 20 / 24。
+// 24 是任务列表标题专用：这块屏自己看、顶多四五条，看清比塞字更重要。
 #pragma once
 
 #include <lvgl.h>
@@ -23,13 +22,15 @@ LV_FONT_DECLARE(cb_cjk_14);
 LV_FONT_DECLARE(cb_cjk_16);
 LV_FONT_DECLARE(cb_cjk_18);
 LV_FONT_DECLARE(cb_cjk_20);
+LV_FONT_DECLARE(cb_cjk_24);
 
-// 任何可能含中文或 · 的标签都用这五个，别直接用 lv_font_montserrat_*
+// 任何可能含中文或 · 的标签都用这些，别直接用 lv_font_montserrat_*
 const lv_font_t *font_mix_12();
 const lv_font_t *font_mix_14();
 const lv_font_t *font_mix_16();
 const lv_font_t *font_mix_18();
 const lv_font_t *font_mix_20();
+const lv_font_t *font_mix_24();
 
 #ifdef __cplusplus
 }

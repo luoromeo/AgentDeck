@@ -83,6 +83,16 @@
   #error "不支持的芯片：只写了 ESP32-C6 和 ESP32-S3 的脚位"
 #endif
 
+// 显示朝向。CO5300 的 MADCTL 只有镜像、没有行列交换，90°/270° 必须在
+// flush 里软件转置像素（见 main.cpp）。方屏 480×480，转完分辨率不变。
+//   0 = 出厂原样
+//   1 = 顺时针 90°
+//   2 = 180°
+//   3 = 逆时针 90°（往左转，方便桌面竖着摆）
+#ifndef BUDDY_DISP_ROT
+#define BUDDY_DISP_ROT 3
+#endif
+
 // ---- 音频（本期固件不用，留着备查）----
 // C6:   I2S MCLK 19 / BCLK 20 / DIN 21 / LRCK 22 / DOUT 23，功放使能走 ALDO2
 // S3:   见下方旧注释，官方示例为 ES7210 双麦 + ES8311

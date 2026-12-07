@@ -46,9 +46,11 @@ def is_ours(entry) -> bool:
     blob = json.dumps(entry, ensure_ascii=False)
     return any(m in blob for m in MARKS)
 
-# 只注册「只读旁听」事件。**不要**加 beforeShellExecution / beforeMCPExecution /
-# beforeReadFile / subagentStart —— 它们是审批闸门，hook 一开口就会改变 Cursor
-# 的原生审批行为（allow 绕过弹窗，ask 强制弹窗）。
+# beforeShellExecution / beforeMCPExecution 是审批闸门：stdout 里**绝不能**带
+# permission。回 {} 等于旁听——Cursor 自己的 allowlist / 弹窗照旧；回 allow 会
+# 替你批准，回 ask 又会每条都弹。我们要它们，只是为了在弹窗期间把屏幕改成
+# NEEDS YOU（以前靠 pre→post 空窗猜，长命令会误报、真审批又会拖成 stale）。
+# 仍然不要加 beforeReadFile / subagentStart。
 EVENTS = [
     "sessionStart",
     "sessionEnd",
@@ -58,7 +60,10 @@ EVENTS = [
     "preToolUse",
     "postToolUse",
     "postToolUseFailure",
+    "beforeShellExecution",
     "afterShellExecution",
+    "beforeMCPExecution",
+    "afterMCPExecution",
     "afterFileEdit",
     "preCompact",
     "stop",
@@ -95,6 +100,7 @@ def cmd_body() -> str:
         "--data-binary @- http://127.0.0.1:8788/event >nul 2>&1\r\n"
         'if /I "%EV%"=="preToolUse" goto :allow\r\n'
         'if /I "%EV%"=="beforeSubmitPrompt" goto :cont\r\n'
+        "rem beforeShell/MCP and everything else: empty object = observe only\r\n"
         "echo {}\r\n"
         "goto :eof\r\n"
         ":allow\r\n"
@@ -154,6 +160,13 @@ def selftest() -> bool:
          lambda o: isinstance(o, dict)),
         ({"hook_event_name": "beforeSubmitPrompt", "prompt": "hi", "__selftest": True},
          lambda o: o.get("continue") is True),
+        # 审批闸门必须是旁听：stdout 里不能出现 permission，否则会改 Cursor 原生弹窗
+        ({"hook_event_name": "beforeShellExecution", "command": "echo hi",
+          "__selftest": True, "conversation_id": "selftest"},
+         lambda o: isinstance(o, dict) and "permission" not in o),
+        ({"hook_event_name": "beforeMCPExecution", "tool_name": "x",
+          "__selftest": True, "conversation_id": "selftest"},
+         lambda o: isinstance(o, dict) and "permission" not in o),
     ]
     ok = True
     for payload, check in samples:
@@ -249,6 +262,8 @@ def status() -> int:
         print(f"其他 hooks : {', '.join(sorted(others))}")
     lnk = startup_lnk()
     print(f"开机自启   : {'已启用' if lnk.exists() else '未启用'}  {lnk}")
+    pe = packed_exe()
+    print(f"打包 exe   : {'存在  ' + str(pe) if pe else '未打包  跑 bridge\\pack.cmd'}")
     return 0
 
 
@@ -258,24 +273,43 @@ def startup_lnk() -> Path:
     return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "AgentDeck.lnk"
 
 
+def packed_exe() -> Path | None:
+    """优先用打包好的 AgentDeck.exe，避免开机还依赖本机 Python。"""
+    cands = [
+        BRIDGE_DIR / "dist" / "AgentDeck" / "AgentDeck.exe",
+        BRIDGE_DIR / "AgentDeck.exe",
+    ]
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
 def add_autostart() -> None:
     lnk = startup_lnk()
-    pyw = Path(sys.executable).with_name("pythonw.exe")
-    exe = pyw if pyw.exists() else Path(sys.executable)
+    packed = packed_exe()
+    if packed:
+        # 目录版 exe：无 Arguments，工作目录就是它自己的文件夹
+        target, args, wd = packed, "", str(packed.parent)
+    else:
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        target = pyw if pyw.exists() else Path(sys.executable)
+        args = f'"{BRIDGE}"'
+        wd = str(BRIDGE_DIR)
     ps = (
         "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
         "$s.TargetPath='{exe}';"
-        "$s.Arguments='\"{script}\"';"
+        "$s.Arguments='{args}';"
         "$s.WorkingDirectory='{wd}';"
         "$s.IconLocation='{exe}';"
         "$s.Save()"
-    ).format(lnk=lnk, exe=exe, script=BRIDGE, wd=BRIDGE_DIR)
+    ).format(lnk=lnk, exe=target, args=args.replace("'", "''"), wd=wd)
     try:
         subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        print(f"[ok] 开机自启已创建：{lnk.name}")
+        print(f"[ok] 开机自启已创建：{lnk.name} → {target}")
     except Exception as e:
-        print(f"[warn] 创建自启失败：{e}\n       可手动把这条命令放进启动项：{exe} \"{BRIDGE}\"")
+        print(f"[warn] 创建自启失败：{e}\n       可手动把 {target} 放进启动项")
 
 
 def main() -> int:

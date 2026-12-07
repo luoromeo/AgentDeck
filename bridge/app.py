@@ -204,6 +204,8 @@ class AgentDeckApp:
         root.geometry(f"{self.px(W_BASE)}x{self.px(H_BASE)}")
         root.minsize(self.px(780), self.px(500))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # 最小化按钮也藏托盘，别在任务栏留一个软盘图标
+        root.bind("<Unmap>", self.on_unmap)
 
         self.mono = pick_mono(root)
         self._build()
@@ -365,27 +367,43 @@ class AgentDeckApp:
         else:
             self.refresh_once()
 
-    def on_close(self) -> None:
-        """点 × 只最小化到任务栏，不退出。
+    def hide_to_tray(self) -> None:
+        """窗口从任务栏消失，只留托盘小图标。
 
-        退出只有一个入口：托盘图标右键 → 退出。
-        这样"关掉窗口"不会误杀后台服务，设备那边也不会突然掉线。
+        iconify 会在任务栏留一个按钮（用户截图里那个软盘），重复且占地方；
+        withdraw 才是真·托盘驻留。退出仍只有托盘右键 → 退出。
         """
-        if self.tray is not None and not self.quitting:
-            self.root.iconify()
-            if not self._hid_hint:
-                self._hid_hint = True
-                try:
-                    self.tray.notify("已最小化到任务栏。退出：右键托盘图标 → 退出。", APP_NAME)
-                except Exception:
-                    pass          # 气泡提示失败无所谓，行为本身不变
+        if self.tray is None or self.quitting:
             return
-        # 托盘没起来时不能把用户锁在外面：这种极端情况才允许 × 直接退出
+        self.root.withdraw()
+        if not self._hid_hint:
+            self._hid_hint = True
+            try:
+                self.tray.notify("已隐藏到托盘。需要时点小图标打开；退出：右键 → 退出。", APP_NAME)
+            except Exception:
+                pass          # 气泡提示失败无所谓，行为本身不变
+
+    def on_close(self) -> None:
+        """点 × 藏到托盘，不退出。托盘没起来时才允许 × 真退出。"""
+        if self.tray is not None and not self.quitting:
+            self.hide_to_tray()
+            return
         self.quit_app()
+
+    def on_unmap(self, event) -> None:
+        # 点任务栏最小化也会 Unmap；state==iconic 才是最小化，
+        # 别把 withdraw / 切虚拟桌面误当成最小化。
+        if event.widget is not self.root or self.quitting:
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.hide_to_tray()
+        except Exception:
+            pass
 
     def show_window(self, icon=None, item=None) -> None:
         try:
-            self.root.deiconify()      # iconify 与 withdraw 都能还原
+            self.root.deiconify()      # withdraw / iconify 都能还原
             self.root.state("normal")
             self.root.lift()
             self.root.focus_force()

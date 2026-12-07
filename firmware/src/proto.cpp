@@ -13,7 +13,8 @@
 // 现在按 UTF-8 序列长度整体搬，放不下就整个字丢掉（宁可少一个字，不留乱码）。
 static bool utf8_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
 
-static void copy_utf8(char *dst, size_t cap, const char *src) {
+// keep_nl：详情 console 靠 '\n' 分行；其它字段仍把控制符压成空格，避免脏数据。
+static void copy_utf8_ex(char *dst, size_t cap, const char *src, bool keep_nl) {
   if (!dst || cap == 0) return;
   size_t i = 0;
   dst[0] = '\0';
@@ -25,7 +26,8 @@ static void copy_utf8(char *dst, size_t cap, const char *src) {
 
     if (c < 0x80) {
       if (i + 2 > cap) break;
-      dst[i++] = (c >= 0x20 && c != 0x7F) ? (char)c : ' ';   // 换行/控制符压成空格
+      if (keep_nl && c == '\n') dst[i++] = '\n';
+      else dst[i++] = (c >= 0x20 && c != 0x7F) ? (char)c : ' ';
       p++;
       continue;
     }
@@ -34,20 +36,24 @@ static void copy_utf8(char *dst, size_t cap, const char *src) {
     if ((c & 0xE0) == 0xC0)      len = 2;
     else if ((c & 0xF0) == 0xE0) len = 3;
     else if ((c & 0xF8) == 0xF0) len = 4;
-    else { p++; continue; }                                  // 非法首字节，丢掉
+    else { p++; continue; }
 
     bool ok = true;
     for (size_t k = 1; k < len; k++) {
       if (!utf8_cont(p[k])) { ok = false; break; }
     }
-    if (!ok) { p++; continue; }                              // 残缺序列，丢掉
+    if (!ok) { p++; continue; }
 
-    if (i + len + 1 > cap) break;                            // 放不下整个字
+    if (i + len + 1 > cap) break;
     memcpy(dst + i, p, len);
     i += len;
     p += len;
   }
   dst[i] = '\0';
+}
+
+static void copy_utf8(char *dst, size_t cap, const char *src) {
+  copy_utf8_ex(dst, cap, src, false);
 }
 
 bool proto_feed(const char *line, Buddy *m) {
@@ -66,7 +72,8 @@ bool proto_feed(const char *line, Buddy *m) {
     copy_utf8(m->d_label,  sizeof(m->d_label),  doc["l"] | "");
     copy_utf8(m->d_action, sizeof(m->d_action), doc["a"] | "");
     copy_utf8(m->d_status, sizeof(m->d_status), doc["s"] | "");
-    copy_utf8(m->d_text,   sizeof(m->d_text),   doc["d"] | "");
+    // console 多行：必须保留 '\n'，否则固件只能看到一整坨糊在一起的字。
+    copy_utf8_ex(m->d_text, sizeof(m->d_text), doc["d"] | "", true);
     copy_utf8(m->d_model,  sizeof(m->d_model),  doc["m"] | "");
     copy_utf8(m->d_note,   sizeof(m->d_note),   doc["x"] | "");
     m->d_step    = (uint16_t)(doc["n"] | 0);
@@ -143,6 +150,16 @@ bool proto_feed(const char *line, Buddy *m) {
       k++;
     }
     m->qn = k;
+  }
+
+  // 今日统计：可选。老桥接不发就保留上一轮，别把屏刷成全 0。
+  JsonObject ds = doc["ds"];
+  if (!ds.isNull()) {
+    m->day_tasks   = (uint16_t)(ds["t"] | 0);
+    m->day_secs    = (uint32_t)(ds["s"] | 0);
+    m->day_tools   = (uint16_t)(ds["c"] | 0);
+    m->day_longest = (uint32_t)(ds["l"] | 0);
+    m->day_on      = true;
   }
 
   // 走势线打点：15 秒一个。没满之前往后追加（线从左往右长出来），满了整体左移。

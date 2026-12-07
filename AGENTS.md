@@ -128,9 +128,9 @@ storages），所以"在屏幕上点头就批准"需要绕路（推前台/发按
 
 ## 页面顺序（tileview 的列号）
 
-`ui.h`：`WATER 0 / POMO 1 / QUOTA 2 / TASKS 3 / DEVICES 4 / SETTINGS 5`，配对页 `9`。
+`ui.h`：`WATER 0 / POMO 1 / QUOTA 2 / TASKS 3 / STATS 4 / DEVICES 5 / SETTINGS 6`，配对页 `9`。
 改顺序只需改 `ui.h`（跳转全用符号名），但要同步 `virtual_screen.html` 的页码边界与
-`PAGE_NAME` 数组、以及每页的 `dots(6, idx)`。
+`PAGE_NAME` 数组、以及每页的 `dots(7, idx)`。
 
 ## 提交
 
@@ -155,5 +155,5 @@ $base = "file:///<repo>/bridge/virtual_screen.html"
   "$base?page=2&fake=1&shot=1"
 ```
 
-页码：0 Water / 1 Pomodoro / 2 Quota / 3 Tasks / 4 Devices / 5 Settings，
+页码：0 Water / 1 Pomodoro / 2 Quota / 3 Tasks / 4 Stats / 5 Devices / 6 Settings，
 另外 `&pomo=run` 看正计时、`&cups=3` 定杯数。

@@ -7,14 +7,15 @@ Agent 额度采集
 给屏幕第一页提供「各家的额度还剩多少」。三家三个来源，全都读本机已有的东西，
 不额外要用户登录：
 
-  cursor     state.vscdb 里的 accessToken（Electron v10，DPAPI 保护）
+  cursor     数据目录（可自定义 user-data-dir）里：优先 state.vscdb 解密 JWT，
+             再回退 auth.json。auth.json 可能是旧账号残留，不能抢先。
              → POST /aiserver.v1.DashboardService/GetCurrentPeriodUsage
              拿到 included usage 百分比 + 本计费周期结束时间
   workbuddy  workbuddy.db 的 session_usage
              没有总额度字段，只有每个会话的 used/size（上下文窗口）和
              每次请求的 credit，所以主指标报上下文占用率
-  dsh        DeepSeek 官方余额接口（需要 DEEPSEEK_API_KEY）
-             余额是绝对值，没有分母，进度条画成「无上限」样式
+  dsh        优先 DSH 登录态（credentials 里 platform grant + x-dsh-auth-token）；
+             否则 DEEPSEEK_API_KEY → /user/balance。余额无分母，进度条留空
 
 刷新策略：后台线程 60 秒一次，HTTP 线程只读缓存，绝不阻塞状态推送。
 Cursor 的 token 解密只做一次，解不开就跳过——不猜、不伪造数字。
@@ -34,14 +35,19 @@ import time
 import urllib.error
 import urllib.request
 
-CURSOR_LOCAL_STATE = os.path.expandvars(r"%APPDATA%\Cursor\Local State")
-CURSOR_VSCDB = os.path.expandvars(r"%APPDATA%\Cursor\User\globalStorage\state.vscdb")
+# Cursor 默认目录；真正路径见 _cursor_paths()——很多人用 --user-data-dir 迁走数据。
+_CURSOR_DEFAULT_DIR = os.path.expandvars(r"%APPDATA%\Cursor")
+_AGENTDECK_DIR = os.path.expandvars(r"%APPDATA%\AgentDeck")
 WB_DB = os.path.expanduser("~/.workbuddy/workbuddy.db")
 
 PERIOD_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
 PLAN_INFO_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo"
 PROFILE_URL = "https://api2.cursor.sh/auth/full_stripe_profile"
 DEEPSEEK_BALANCE = "https://api.deepseek.com/user/balance"
+# DSH 桌面端登录态走 Platform，不是 OpenAPI sk- key。
+# getBalance：x-dsh-auth-token → /api/v0/users/get_user_summary（harness 同源）
+DEEPSEEK_PLATFORM_SUMMARY = "https://platform.deepseek.com/api/v0/users/get_user_summary"
+DSH_CREDENTIALS = os.path.expanduser("~/.dsh/.credentials.yaml")
 
 REFRESH_SEC = 60
 
@@ -104,44 +110,187 @@ def _dpapi(blob: bytes) -> bytes:
 _cursor_tok: str | None = None
 _cursor_tok_at = 0.0
 _cursor_plan: str | None = None
+_cursor_dir: str | None = None
+_cursor_dir_at = 0.0
+
+
+def _remember_cursor_dir(path: str) -> None:
+    """下次 Cursor 没开时还能找到迁走的 user-data-dir。"""
+    try:
+        os.makedirs(_AGENTDECK_DIR, exist_ok=True)
+        with open(os.path.join(_AGENTDECK_DIR, "cursor_data_dir.txt"), "w",
+                  encoding="utf-8") as f:
+            f.write(path)
+    except OSError:
+        pass
+
+
+def _cursor_data_dir() -> str:
+    """解析 Cursor 真正的用户数据目录。
+
+    本机踩过：默认 %APPDATA%\\Cursor 里只有过期 Free 的 auth.json，
+    真·Super 登录态在 E:\\CursorData\\Cursor（启动参数 --user-data-dir）。
+    读错目录就会把别人的 0% Free 当成当前配额。
+    """
+    global _cursor_dir, _cursor_dir_at
+    now = time.time()
+    if _cursor_dir and now - _cursor_dir_at < 300:
+        return _cursor_dir
+
+    candidates: list[str] = []
+    for env_key in ("AGENTDECK_CURSOR_DATA", "CURSOR_USER_DATA_DIR"):
+        v = os.environ.get(env_key) or ""
+        if v.strip():
+            candidates.append(os.path.expandvars(v.strip().strip('"')))
+
+    # 正在跑的 Cursor.exe 命令行里抠 --user-data-dir
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            [
+                "powershell", "-NoProfile", "-Command",
+                "(Get-CimInstance Win32_Process | "
+                "Where-Object { $_.Name -eq 'Cursor.exe' -and $_.CommandLine })."
+                "CommandLine",
+            ],
+            text=True, timeout=8, stderr=subprocess.DEVNULL, errors="replace",
+        )
+        for line in out.splitlines():
+            m = re.search(r'--user-data-dir=(?:"([^"]+)"|(\S+))', line)
+            if m:
+                candidates.append(m.group(1) or m.group(2))
+    except Exception:
+        pass
+
+    remembered = os.path.join(_AGENTDECK_DIR, "cursor_data_dir.txt")
+    try:
+        with open(remembered, encoding="utf-8") as f:
+            p = f.read().strip()
+            if p:
+                candidates.append(p)
+    except OSError:
+        pass
+
+    candidates.append(_CURSOR_DEFAULT_DIR)
+
+    seen: set[str] = set()
+    picked = _CURSOR_DEFAULT_DIR
+    for c in candidates:
+        c = os.path.normpath(c)
+        if not c or c.lower() in seen:
+            continue
+        seen.add(c.lower())
+        # 有 Local State + state.vscdb 才算「真·IDE 配置目录」；
+        # 只有 auth.json 的空壳目录（本机 %APPDATA%\Cursor）会骗过明文路径。
+        vscdb = os.path.join(c, "User", "globalStorage", "state.vscdb")
+        local_state = os.path.join(c, "Local State")
+        if os.path.isfile(vscdb) and os.path.isfile(local_state):
+            picked = c
+            break
+        if os.path.isfile(os.path.join(c, "auth.json")) and picked == _CURSOR_DEFAULT_DIR:
+            picked = c
+
+    _cursor_dir, _cursor_dir_at = picked, now
+    if picked != _CURSOR_DEFAULT_DIR:
+        _remember_cursor_dir(picked)
+    return picked
+
+
+def _cursor_paths() -> tuple[str, str, str]:
+    root = _cursor_data_dir()
+    return (
+        os.path.join(root, "auth.json"),
+        os.path.join(root, "Local State"),
+        os.path.join(root, "User", "globalStorage", "state.vscdb"),
+    )
+
+
+def _token_from_vscdb(local_state: str, vscdb: str) -> str | None:
+    """Local State 的 DPAPI 密钥 + state.vscdb 里 cursorAuth/accessToken。
+
+    新前缀 `cursor-safe-storage:v1:<b64>`，解完仍是 Electron v10 AES-GCM blob。
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    with open(local_state, encoding="utf-8") as f:
+        state = json.load(f)
+    key = _dpapi(base64.b64decode(state["os_crypt"]["encrypted_key"])[5:])
+
+    con = sqlite3.connect("file:%s?mode=ro" % vscdb.replace("\\", "/"),
+                          uri=True, timeout=2)
+    try:
+        row = con.execute(
+            "select value from ItemTable where key='cursorAuth/accessToken'"
+        ).fetchone()
+    finally:
+        con.close()
+    if not row or not row[0]:
+        return None
+
+    raw_s = row[0]
+    if isinstance(raw_s, bytes):
+        blob = raw_s
+    else:
+        s = str(raw_s)
+        if s.count(".") == 2 and s.startswith("eyJ"):
+            return s
+        # cursor-safe-storage:v1:<b64> 或历史形态 …:…:<b64>
+        if ":" in s:
+            s = s.split(":")[-1]
+        blob = base64.b64decode(s)
+
+    if not blob.startswith(b"v10"):
+        raise ValueError("unexpected safeStorage magic %r" % blob[:8])
+    return AESGCM(key).decrypt(blob[3:15], blob[15:], None).decode()
+
+
+def _token_from_auth_json(path: str) -> str | None:
+    with open(path, encoding="utf-8") as f:
+        auth = json.load(f)
+    tok = auth.get("accessToken") or auth.get("token")
+    if isinstance(tok, str) and tok.count(".") == 2:
+        return tok
+    return None
 
 
 def _cursor_token() -> str | None:
     """解出 Cursor 的 JWT。
 
-    v10 blob = "v10" + AES-256-GCM(nonce 12 | ciphertext | tag 16)，
-    密钥本身在 Local State 里被 DPAPI 包着。这一套是 Chromium 的既定做法，
-    Cursor 只是换了个 "cursor-safe-storage:" 前缀。
+    顺序刻意是 vscdb → auth.json：本机 auth.json 曾是另一个 Free 账号的明文 JWT，
+    API 仍 200，但计划/用量跟 IDE 设置页（Super 周额度）完全对不上。
     """
-    global _cursor_tok, _cursor_tok_at
+    global _cursor_tok, _cursor_tok_at, _cursor_plan
     if _cursor_tok and time.time() - _cursor_tok_at < 1800:
         return _cursor_tok
 
-    try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    auth_json, local_state, vscdb = _cursor_paths()
+    errs: list[str] = []
 
-        with open(CURSOR_LOCAL_STATE, encoding="utf-8") as f:
-            state = json.load(f)
-        key = _dpapi(base64.b64decode(state["os_crypt"]["encrypted_key"])[5:])
-
-        con = sqlite3.connect("file:%s?mode=ro" % CURSOR_VSCDB.replace("\\", "/"),
-                              uri=True, timeout=2)
+    if os.path.isfile(local_state) and os.path.isfile(vscdb):
         try:
-            row = con.execute(
-                "select value from ItemTable where key='cursorAuth/accessToken'"
-            ).fetchone()
-        finally:
-            con.close()
-        if not row or not row[0]:
-            return None
+            tok = _token_from_vscdb(local_state, vscdb)
+            if tok:
+                _cursor_tok, _cursor_tok_at = tok, time.time()
+                _cursor_plan = None  # 换账号后别沿用旧 plan 缓存
+                _warned.pop("cursor", None)
+                return tok
+        except Exception as e:
+            errs.append("vscdb: %s" % e)
 
-        raw = base64.b64decode(str(row[0]).split(":", 2)[2])
-        tok = AESGCM(key).decrypt(raw[3:15], raw[15:], None).decode()
-        _cursor_tok, _cursor_tok_at = tok, time.time()
-        return tok
-    except Exception as e:
-        _warned["cursor"] = "token: %s" % e
-        return None
+    if os.path.isfile(auth_json):
+        try:
+            tok = _token_from_auth_json(auth_json)
+            if tok:
+                _cursor_tok, _cursor_tok_at = tok, time.time()
+                _cursor_plan = None
+                _warned.pop("cursor", None)
+                return tok
+        except Exception as e:
+            errs.append("auth.json: %s" % e)
+
+    if errs:
+        _warned["cursor"] = "; ".join(errs)
+    return None
 
 
 def _plan_name() -> str:
@@ -191,6 +340,32 @@ def _reset_text(ms: int) -> str:
 
 # ---------------------------------------------------------------- 三个采集器
 
+def _cursor_included_pct(d: dict, pu: dict) -> float | None:
+    """Cursor 面板上的「included usage %」。
+
+    Cursor 员工确认（forum 2026-08）：displayMessage 用 includedSpend/limit；
+    totalPercentUsed / autoPercentUsed 是另一套内部池指标，会跟面板对不上。
+    本机 Free 实测：displayMessage=0%，totalPercentUsed=50% —— 用错字段就
+    会画半管进度条，看着像还剩一半，其实 included 额度是 0。
+    """
+    limit = pu.get("limit")
+    included = pu.get("includedSpend")
+    try:
+        lim = float(limit) if limit is not None else 0.0
+        if lim > 0 and included is not None:
+            return max(0.0, min(100.0, 100.0 * float(included) / lim))
+    except (TypeError, ValueError):
+        pass
+
+    msg = str(d.get("displayMessage") or "")
+    if re.search(r"hit your usage limit", msg, re.I):
+        return 100.0
+    m = re.search(r"used\s+(\d+(?:\.\d+)?)\s*%", msg, re.I)
+    if m:
+        return max(0.0, min(100.0, float(m.group(1))))
+    return None
+
+
 def _cursor_item() -> dict | None:
     tok = _cursor_token()
     if not tok:
@@ -200,29 +375,53 @@ def _cursor_item() -> dict | None:
               headers={"Authorization": "Bearer " + tok,
                        "Content-Type": "application/json"}, timeout=10)
     pu = d.get("planUsage") or {}
-    pct = float(pu.get("totalPercentUsed") or 0)
+
+    # 进度条跟 Cursor 设置页同一套「included %」，不要用 totalPercentUsed
+    pct = _cursor_included_pct(d, pu)
+    if pct is None:
+        pct = float(pu.get("totalPercentUsed") or 0)
 
     # 金额单位是「分」，不是美元；displayThreshold 是基点（1/10000），
     # 它不是额度，绝不能拿来当分母（曾经这么写，Free 账号被显示成 $100/$200）。
     spent_cents = pu.get("totalSpend")
+    included_cents = pu.get("includedSpend")
     limit_cents = pu.get("limit")          # Free 账号没有这个字段：included 额度是 0
+    auto_pct = float(pu.get("autoPercentUsed") or 0)
 
     reset = _reset_text(int(d.get("billingCycleEnd") or 0))
     plan = _plan_name()
 
     fv, sub = "-", reset
-    if spent_cents is not None:
-        spent_usd = float(spent_cents) / 100.0
-        if limit_cents:
+    if limit_cents:
+        # 有 included 上限：主数字用 included/limit（跟面板一致）
+        try:
+            used_cents = float(included_cents) if included_cents is not None else float(spent_cents or 0)
             cap_usd = float(limit_cents) / 100.0
-            fv = "$%.2f / $%.2f" % (spent_usd, cap_usd)
-            sub = "$%.2f of $%.2f included · %s" % (spent_usd, cap_usd, reset)
+            used_usd = used_cents / 100.0
+            fv = "$%.2f / $%.2f" % (used_usd, cap_usd)
+            sub = "$%.2f of $%.2f included · %s" % (used_usd, cap_usd, reset)
+        except (TypeError, ValueError):
+            fv, sub = "-", reset
+    elif spent_cents is not None:
+        # Free / 无 included 上限：只报花了多少。Auto 池耗尽时在副标题点明，
+        # 否则 0% 进度条 + 静默会让人以为"还能用"。
+        spent_usd = float(spent_cents) / 100.0
+        fv = "$%.2f used" % spent_usd
+        if auto_pct >= 99.5:
+            sub = "$%.2f used · Auto empty" % spent_usd
         else:
-            # 没有 included 额度（Free 就是这种）：只说花了多少，不编分母
-            fv = "$%.2f used" % spent_usd
             sub = "$%.2f used · %s" % (spent_usd, reset)
+    else:
+        # Super/Ultra 周额度：planUsage 只有百分比，没有美元 included/limit。
+        # 跟设置页「Weekly usage limit 36%」对齐，主数字就显示百分比。
+        fv = "%d%%" % round(pct)
+        sub = ("%s · %s" % (plan, reset)) if plan and plan != "-" else reset
 
-    fs = ("%s · %s" % (plan, reset)) if plan and plan != "-" else reset
+    # fs 上屏只有 26 字符：Free + Auto empty 比 reset 更关键
+    if not limit_cents and spent_cents is not None and auto_pct >= 99.5:
+        fs = ("%s · Auto empty" % plan) if plan and plan != "-" else "Auto empty"
+    else:
+        fs = ("%s · %s" % (plan, reset)) if plan and plan != "-" else reset
 
     return {
         "id": "cursor",
@@ -240,8 +439,9 @@ def _cursor_item() -> dict | None:
 def _workbuddy_item() -> dict | None:
     """WorkBuddy 没有对外额度接口，用上下文窗口占用当额度。
 
-    只算最近 24 小时动过的会话；used/size 是 token，满 300k 就会压缩，
-    这是本机能看到的、唯一带分母的消耗指标。
+    used/size 是 token，满 300k 就会压缩——本机能看到的、唯一带分母的消耗指标。
+    优先取最近 24h 动过的会话里最满的一条；若都静默了，退回全库最近一条并
+    在副标题标年龄（"3d ago"），避免配额页整张卡消失，也避免把僵尸占用当实时。
     """
     if not os.path.exists(WB_DB):
         return None
@@ -251,25 +451,50 @@ def _workbuddy_item() -> dict | None:
         rows = con.execute("select used,size,updated_at from session_usage").fetchall()
     finally:
         con.close()
-
-    cutoff = (time.time() - 86400) * 1000
-    live = [r for r in rows if (r[2] or 0) >= cutoff]
-    if not live:
+    if not rows:
         return None
 
-    used, size = max(((int(r[0] or 0), int(r[1] or 1)) for r in live),
-                     key=lambda t: t[0] / max(t[1], 1))
+    now_ms = time.time() * 1000
+    cutoff = now_ms - 86400 * 1000
+    live = [r for r in rows if (r[2] or 0) >= cutoff]
+    stale = False
+    if live:
+        pick = max(live, key=lambda r: int(r[0] or 0) / max(int(r[1] or 1), 1))
+        pool_n = len(live)
+    else:
+        # 24h 内没人动：宁显示最近一条 + 年龄，也不整卡消失（用户要看配额页）
+        pick = max(rows, key=lambda r: r[2] or 0)
+        pool_n = 1
+        stale = True
+
+    used, size = int(pick[0] or 0), int(pick[1] or 1)
     pct = used * 100.0 / max(size, 1)
+    fv = "%.1fk / %dk" % (used / 1000.0, size / 1000)
+
+    if stale:
+        age_h = max(0.0, (now_ms - (pick[2] or 0)) / 3600000.0)
+        if age_h >= 48:
+            age = "%dd ago" % max(1, int(age_h // 24))
+        else:
+            age = "%dh ago" % max(1, int(age_h))
+        sub = "context · last %s" % age
+        fs = "context · %s" % age
+    elif pool_n == 1:
+        sub = "context window"
+        fs = "context window"
+    else:
+        sub = "context · fullest of %d sessions" % pool_n
+        fs = "context · fullest of %d" % pool_n
+
     return {
         "id": "workbuddy",
         "name": "WORKBUDDY",
         "plan": "ctx",
         "pct": max(0.0, min(100.0, pct)),
-        "value": "%.1fk / %dk" % (used / 1000.0, size / 1000),
-        "sub": "context · fullest of %d session%s" % (len(live), "" if len(live) == 1 else "s"),
-        "fv": "%.1fk / %dk" % (used / 1000.0, size / 1000),
-        "fs": ("context window" if len(live) == 1
-               else "context · fullest of %d" % len(live)),
+        "value": fv,
+        "sub": sub,
+        "fv": fv,
+        "fs": fs,
         "ok": True,
     }
 
@@ -290,7 +515,7 @@ def _deepseek_key() -> str | None:
     # DeepSeek 桌面客户端（dsh）把 key 存在 ~/.dsh/.credentials.yaml 的 refs 下。
     # 一行 yaml，不值得为它引 pyyaml，按 key 名抓值即可。
     try:
-        with open(os.path.expanduser("~/.dsh/.credentials.yaml"), encoding="utf-8") as f:
+        with open(DSH_CREDENTIALS, encoding="utf-8") as f:
             m = re.search(r"^\s*DEEPSEEK_API_KEY\s*:\s*[\"']?([A-Za-z0-9_\-]+)",
                           f.read(), re.M)
         if m:
@@ -300,19 +525,76 @@ def _deepseek_key() -> str | None:
     return None
 
 
-def _dsh_item() -> dict:
-    key = _deepseek_key()
-    if not key:
-        return {
-            "id": "dsh", "name": "DSH", "plan": "-", "pct": -1,
-            "value": "no key", "sub": "set DEEPSEEK_API_KEY",
-            "fv": "no key", "fs": "no api key on this pc", "ok": False,
-        }
+def _deepseek_account_token() -> str | None:
+    """DSH 登录态 grant（platform.deepseek.com），不是 OpenAPI sk- key。
 
+    本机实测：refs.DEEPSEEK_API_KEY 已 401，但 deepseek-account-platform/default
+    的 token + 头 x-dsh-auth-token 仍能拉到余额。和 harness 的 getBalance 同源。
+    """
+    try:
+        with open(DSH_CREDENTIALS, encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(
+            r"deepseek-account-platform/default:.*?^\s+token:\s*([A-Za-z0-9_\-]+)",
+            text, re.M | re.S,
+        )
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _fmt_money(sym: str, raw) -> str:
+    """Platform 会回 '4.4480928400000000' 这种尾巴，屏上只留到分。"""
+    try:
+        return "%s%.2f" % (sym, float(raw))
+    except (TypeError, ValueError):
+        return "%s%s" % (sym, raw)
+
+
+def _dsh_from_platform(tok: str) -> dict:
+    d = _http(DEEPSEEK_PLATFORM_SUMMARY,
+              headers={"x-dsh-auth-token": tok, "Accept": "application/json"},
+              timeout=10)
+    # Platform 业务错误也常 HTTP 200 + code!=0（例如 40003 登录失效）
+    if int(d.get("code") or 0) != 0:
+        raise RuntimeError("platform auth %s" % (d.get("msg") or d.get("code")))
+    biz = ((d.get("data") or {}).get("biz_data") or {})
+    normals = biz.get("normal_wallets") or []
+    bonuses = biz.get("bonus_wallets") or []
+    if not normals and not bonuses:
+        raise RuntimeError("no wallets")
+
+    # 同币种把充值钱包 + 赠送金加总；优先 CNY
+    by_cur: dict[str, float] = {}
+    for w in list(normals) + list(bonuses):
+        cur = str(w.get("currency") or "CNY")
+        try:
+            by_cur[cur] = by_cur.get(cur, 0.0) + float(w.get("balance") or 0)
+        except (TypeError, ValueError):
+            continue
+    if not by_cur:
+        raise RuntimeError("empty wallet amounts")
+    cur = "CNY" if "CNY" in by_cur else next(iter(by_cur))
+    total = by_cur[cur]
+    sym = "¥" if cur == "CNY" else ("$" if cur == "USD" else cur + " ")
+    fv = _fmt_money(sym, total)
+    return {
+        "id": "dsh", "name": "DEEPSEEK", "plan": cur, "pct": -1,
+        "value": fv,
+        "sub": "balance · account",
+        "fv": fv,
+        "fs": "balance · account",
+        "ok": True,
+    }
+
+
+def _dsh_from_api_key(key: str) -> dict:
     d = _http(DEEPSEEK_BALANCE, headers={"Authorization": "Bearer " + key}, timeout=8)
     infos = d.get("balance_infos") or []
     if not infos:
-        return {"id": "dsh", "name": "DSH", "plan": "-", "pct": -1,
+        return {"id": "dsh", "name": "DEEPSEEK", "plan": "-", "pct": -1,
                 "value": "empty", "sub": "no balance record",
                 "fv": "empty", "fs": "no balance record", "ok": False}
 
@@ -320,15 +602,45 @@ def _dsh_item() -> dict:
     cur = b.get("currency", "CNY")
     total = b.get("total_balance", "0")
     sym = "¥" if cur == "CNY" else ("$" if cur == "USD" else cur + " ")
+    fv = _fmt_money(sym, total)
     # 余额没有分母，进度条留空，靠数字本身说话
     return {
-        "id": "dsh", "name": "DSH", "plan": cur, "pct": -1,
-        "value": "%s%s" % (sym, total),
+        "id": "dsh", "name": "DEEPSEEK", "plan": cur, "pct": -1,
+        "value": fv,
         "sub": "balance · %s" % ("available" if d.get("is_available") else "unavailable"),
-        "fv": "%s%s" % (sym, total),
+        "fv": fv,
         "fs": "balance · %s" % ("available" if d.get("is_available") else "unavailable"),
         "ok": True,
     }
+
+
+def _dsh_item() -> dict:
+    # 1) DSH 登录态（本机常用、且 sk- key 过期时仍活着）
+    tok = _deepseek_account_token()
+    if tok:
+        try:
+            return _dsh_from_platform(tok)
+        except Exception as e:
+            _warned["dsh"] = "account: %s" % str(e)[:100]
+
+    # 2) OpenAPI sk- key（环境变量 / config / credentials.refs）
+    key = _deepseek_key()
+    if not key:
+        return {
+            "id": "dsh", "name": "DEEPSEEK", "plan": "-", "pct": -1,
+            "value": "no key", "sub": "sign in DSH or set key",
+            "fv": "no key", "fs": "sign in DSH or set key", "ok": False,
+        }
+    try:
+        return _dsh_from_api_key(key)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return {
+                "id": "dsh", "name": "DEEPSEEK", "plan": "-", "pct": -1,
+                "value": "bad key", "sub": "api key rejected",
+                "fv": "bad key", "fs": "api key rejected", "ok": False,
+            }
+        raise
 
 
 # ---------------------------------------------------------------- 对外
@@ -360,7 +672,7 @@ def _deepseek_item_safe() -> dict:
         return _dsh_item()
     except Exception as e:
         _warned["dsh"] = str(e)[:120]
-        return {"id": "dsh", "name": "DSH", "plan": "-", "pct": -1,
+        return {"id": "dsh", "name": "DEEPSEEK", "plan": "-", "pct": -1,
                 "value": "error", "sub": "request failed", "ok": False}
 
 

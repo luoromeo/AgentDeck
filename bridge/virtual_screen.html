@@ -171,13 +171,14 @@
 </div>
 
 <script>
-const C = { off:'#6b7280', idle:'#3b82f6', think:'#a855f7', work:'#22d3ee', wait:'#f59e0b', done:'#22c55e', err:'#ef4444', stale:'#4b5563' };
-const WORD = { off:'OFFLINE', idle:'Idle', think:'Thinking', work:'Working', wait:'Needs you', done:'Done', err:'Error', stale:'Stale' };
+const C = { off:'#ef4444', idle:'#3b82f6', think:'#a855f7', work:'#22d3ee', wait:'#f59e0b', done:'#22c55e', err:'#ef4444', stale:'#9CA3AF' };
+const WORD = { off:'OFFLINE', idle:'Idle', think:'Thinking', work:'Working', wait:'Needs you', done:'Done', err:'Error', stale:'安静' };
 const M = '"DejaVu Sans Mono", Consolas, monospace';
 const cv = document.getElementById('screen');
 const g = cv.getContext('2d');
-let st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] } };
-let lastOk = 0;      // 上一次成功拿到 /state 的时刻：胶囊的 LIVE/STALE/OFFLINE 只看它
+let st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] },
+           day:{ tasks:0, secs:0, tools:0, longest:0 } };
+let lastOk = 0;      // 上一次成功拿到 /state 的时刻：胶囊的 在线/卡住/掉线 只看它
 let t0 = performance.now();
 
 // 设备形态：未配对时只有配对页；配对后左右滑动四页
@@ -214,7 +215,7 @@ let battPct = 78, battChg = false;
     ui.code = '757';
     presetPair = true;
   }
-  if (q.get('page') !== null) ui.page = Math.max(0, Math.min(5, parseInt(q.get('page'), 10) || 0));
+  if (q.get('page') !== null) ui.page = Math.max(0, Math.min(6, parseInt(q.get('page'), 10) || 0));
   // ?shot=1 只留屏（配合无头浏览器截 480×480，见 docs/screens/）
   if (q.get('shot') === '1') document.documentElement.classList.add('shot');
   if (q.get('batt') !== null) {
@@ -243,7 +244,7 @@ function drawHead(pill, pillCol) {
   stxt('AgentDeck', QX, 44, 20, '#F5F5F5', 'left', 600);
   g.strokeStyle = hexA(pillCol, .65); g.lineWidth = 1;
   rrect(QR - 66 + .5, 25.5, 65, 21, 10.5); g.stroke();
-  stxt(pill, QR - 33, 40, 10, pillCol, 'center', 600);
+  stxt(pill, QR - 33, 40, 12, pillCol, 'center', 600);
 
   // 电量：固件挂在 lv_layer_top()（六页共用，见 ui.cpp BAT_X/BAT_Y），
   // 外壳 24x13 在 288,29，数字右对齐到 352，充电时画一道闪电。
@@ -265,13 +266,13 @@ function drawHead(pill, pillCol) {
   g.fillRect(QX, 62, QW, 1);
 }
 
-// 胶囊说的是"电脑还连着没有"，跟有没有任务无关：
-// 一次 /state 都没拉通才是 OFFLINE，能拉到就是 LIVE（跟真机顶栏同一个判据）。
+// 胶囊说的是"电脑还连着没有"，跟有没有任务无关。
+// 在线 / 卡住 / 掉线，跟会话行上的「安静」不是一个词。
 function linkPill() {
   const age = Date.now() - (lastOk || 0);
-  if (lastOk && age < 5000)  return ['LIVE', '#22C55E'];
-  if (lastOk && age < 60000) return ['STALE', '#F59E0B'];
-  return ['OFFLINE', '#4B5563'];
+  if (lastOk && age < 5000)  return ['在线', '#22C55E'];
+  if (lastOk && age < 60000) return ['卡住', '#F59E0B'];
+  return ['掉线', '#EF4444'];
 }
 
 // 列表里的副标题固定按 40 字符裁 —— 固件在 wire() 里也是这么裁的（真机那一格放不下），
@@ -279,52 +280,89 @@ function linkPill() {
 function listDetail(d) { return String(d || '').slice(0, 40); }
 
 function drawSingle() {
-  // 一条任务都没有：电脑是通的，只是这会儿没东西在跑 —— 别画成 OFFLINE
-  const s = st.sessions[0] || { s:'idle', label:'no tasks', a:'nothing running', d:'', m:'', n:0, e:0 };
-  const col = C[s.s] || C.off;
+  // 空态：电脑通着只是没任务 —— 中间写 nothing running，绝不能画 OFFLINE
+  const empty = !(st.sessions && st.sessions.length);
+  const s = st.sessions[0] || { s:'idle', a:'', d:'', m:'', n:0, e:0 };
+  const col = C.idle;
   const cx = 240, cy = 240, R = 141;      // 296 外框、线宽 14 → 中线半径 141
 
   g.lineWidth = 14; g.strokeStyle = 'rgba(255,255,255,.07)';
   g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.stroke();
 
+  if (empty) {
+    g.strokeStyle = col + '88'; g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.stroke();
+    stxt('nothing running', cx, cy + 8, 20, col, 'center', 600);
+    return;
+  }
+
   if (s.s === 'done' || s.s === 'err') {
-    g.strokeStyle = col; g.beginPath(); g.arc(cx, cy, R, -Math.PI/2, Math.PI*1.5); g.stroke();
-    g.lineWidth = 16; g.strokeStyle = col; g.beginPath();
+    g.strokeStyle = C[s.s]; g.beginPath(); g.arc(cx, cy, R, -Math.PI/2, Math.PI*1.5); g.stroke();
+    g.lineWidth = 16; g.strokeStyle = C[s.s]; g.beginPath();
     if (s.s === 'done') { g.moveTo(cx-34, cy-6); g.lineTo(cx-11, cy+20); g.lineTo(cx+36, cy-32); }
     else { g.moveTo(cx-27,cy-27); g.lineTo(cx+27,cy+27); g.moveTo(cx+27,cy-27); g.lineTo(cx-27,cy+27); }
     g.stroke(); g.lineWidth = 14;
   } else if (s.s === 'idle' || s.s === 'off') {
-    g.strokeStyle = col + '88'; g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.stroke();
+    g.strokeStyle = (C[s.s] || col) + '88'; g.beginPath(); g.arc(cx, cy, R, 0, Math.PI*2); g.stroke();
   } else {
     const spin = (performance.now() - t0) / (s.s === 'think' ? 620 : 1100);
     const span = s.s === 'think' ? 1.5 : 1.9;
-    g.strokeStyle = col; g.lineCap = 'round';
+    g.strokeStyle = C[s.s] || col; g.lineCap = 'round';
     g.beginPath(); g.arc(cx, cy, R, spin, spin + span); g.stroke();
     g.lineCap = 'butt';
     const pulse = 7 + Math.sin(performance.now()/220) * 3;
-    g.fillStyle = col; g.beginPath(); g.arc(cx, cy, pulse, 0, 7); g.fill();
+    g.fillStyle = C[s.s] || col; g.beginPath(); g.arc(cx, cy, pulse, 0, 7); g.fill();
   }
 
-  stxt(WORD[s.s] || '-', cx, cy + 8, 28, col, 'center', 600);
+  stxt(WORD[s.s] || '-', cx, cy + 8, 28, C[s.s] || col, 'center', 600);
   if (s.a) stxt(sEll(s.a, 240, 16), cx, cy + 34, 16, 'rgba(255,255,255,.72)', 'center');
 
-  if (s.d) stxt(sEll(listDetail(s.d), 400, 12), 240, 406, 12, '#6B7280', 'center');
-  stxt(s.m || '-', 34, 436, 12, '#6B7280');
-  stxt('step ' + (s.n||0), 240, 436, 12, '#6B7280', 'center');
+  if (s.d) stxt(sEll(listDetail(s.d), 400, 12), 240, 406, 12, '#9CA3AF', 'center');
+  stxt(s.m || '-', 34, 436, 12, '#9CA3AF');
+  stxt('step ' + (s.n||0), 240, 436, 12, '#9CA3AF', 'center');
   stxt(mmss(s.e||0), 446, 436, 12, '#9CA3AF', 'right');
 }
 
 function drawList() {
-  st.sessions.slice(0, 4).forEach((s, i) => {
-    const y = 92 + i * 82;
+  // 与固件 apply_list 对齐：行高 60+6、组间 +8；标题 24 / 副标题 18 / 状态 16。
+  const rank = { ds: 0, cu: 1, wb: 2 };
+  const sess = [...(st.sessions || [])].sort(
+    (a, b) => (rank[a.ag] ?? 3) - (rank[b.ag] ?? 3));
+  let y = 92;
+  let prev = null;
+  sess.slice(0, 5).forEach((s) => {
+    if (prev && s.ag !== prev) y += 8;
+    prev = s.ag;
     const col = C[s.s] || C.off;
     g.fillStyle = '#0E0E0E';
-    rrect(34, y, 412, 72, 14); g.fill();
-    g.fillStyle = col; rrect(48, y + 15, 6, 42, 3); g.fill();
-    stxt(sEll(s.label, 300, 20, 600), 68, y + 24, 20, '#F5F5F5', 'left', 600);
-    stxt(sEll((s.a || '') + (s.d ? ': ' + listDetail(s.d) : ''), 340, 12), 68, y + 56, 12,
-         '#6B7280');
-    stxt(WORD[s.s] || '', 430, y + 26, 12, col, 'right');
+    rrect(34, y, 412, 60, 14); g.fill();
+    if (s.s === 'wait') {
+      // 等你确认：左边一条琥珀边。只靠右侧小字，扫一眼停不住。
+      g.save();
+      rrect(34, y, 412, 60, 14); g.clip();
+      g.fillStyle = '#F59E0B';
+      g.fillRect(34, y, 4, 60);
+      g.restore();
+    }
+
+    // 图标 y+14/32；标题 top y+5；副标题 top y+34；状态跟标题同行。
+    const bim = brandIconByAg(s.ag);
+    if (bim && bim.complete && bim.naturalWidth) {
+      g.drawImage(bim, 44, y + 14, 32, 32);
+    } else {
+      const letter = s.ag === 'cu' ? 'C' : s.ag === 'wb' ? 'W' : s.ag === 'ds' ? 'D' : '?';
+      g.fillStyle = '#6B7280';
+      rrect(44, y + 14, 32, 32, 8); g.fill();
+      g.textBaseline = 'middle';
+      stxt(letter, 60, y + 30, 16, '#FFF', 'center', 600);
+      g.textBaseline = 'alphabetic';
+    }
+
+    g.textBaseline = 'top';
+    stxt(sEll(s.label, 220, 24, 600), 86, y + 5, 24, '#F5F5F5', 'left', 600);
+    stxt(sEll(s.d || s.a || '', 340, 18), 86, y + 34, 18, '#9CA3AF');
+    stxt(WORD[s.s] || '', 432, y + 10, 16, col, 'right');
+    g.textBaseline = 'alphabetic';
+    y += 66;
   });
 }
 
@@ -472,7 +510,7 @@ function pairTap(e) {
 const SANS = '"Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
 const QX = 34, QR = 446, QW = QR - QX;   // 内容边距（真机同值）
 const Q_HIST = 40;                        // 与固件 BUDDY_HIST_N、quota.py HIST_N 一致
-const Q_ID = { CURSOR: '#60A5FA', WORKBUDDY: '#34D399', DSH: '#C084FC' };
+const Q_ID = { CURSOR: '#60A5FA', WORKBUDDY: '#34D399', DEEPSEEK: '#C084FC', DSH: '#C084FC' };
 
 function sf(size, weight) { g.font = (weight || 400) + ' ' + size + 'px ' + SANS; }
 function stxt(s, x, y, size, color, align, weight) {
@@ -518,14 +556,33 @@ function quotaColor(p) {
 function qDot(x, y, r, col) { g.fillStyle = col; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); }
 
 function qNav(idx) {
-  for (let i = 0; i < 6; i++) qDot(240 + (i - 2.5) * 13, 451, 3.5,
+  // 跟固件 mk_dots 一样：7 页居中，间距 13
+  for (let i = 0; i < 7; i++) qDot(240 + (i - 3) * 13, 451, 3.5,
                                   i === idx ? 'rgba(255,255,255,.9)' : 'rgba(255,255,255,.16)');
 }
 
-// AgentMeter 的图标是 SF Symbols（hexagon+circle / asterisk / sparkle /
-// cube.transparent），字库搬不过来，这里用 path 复刻同样的三个图元，
-// 坐标与固件 ui.cpp 的 MK_* 数组一字不差（40×40 chip 内，圆心 20,20）。
-const Q_MARK = { CURSOR: 'cube', WORKBUDDY: 'star', DSH: 'spark' };
+// 真品牌图标（本机安装目录抠的，见 firmware/tools/gen_brand_icons.py）。
+// 线稿图元留着给未知 provider 回退。
+const Q_MARK = { CURSOR: 'cube', WORKBUDDY: 'star', DEEPSEEK: 'spark', DSH: 'spark' };
+const Q_ICON = {};
+['cursor', 'workbuddy', 'dsh'].forEach((id) => {
+  const im = new Image();
+  im.src = 'assets/icon_' + id + '.png';
+  Q_ICON[id] = im;
+});
+function brandIcon(name) {
+  const n = (name || '').trim().toUpperCase();
+  if (n === 'CURSOR') return Q_ICON.cursor;
+  if (n === 'WORKBUDDY') return Q_ICON.workbuddy;
+  if (n === 'DEEPSEEK' || n === 'DSH') return Q_ICON.dsh;
+  return null;
+}
+function brandIconByAg(ag) {
+  if (ag === 'cu') return Q_ICON.cursor;
+  if (ag === 'wb') return Q_ICON.workbuddy;
+  if (ag === 'ds') return Q_ICON.dsh;
+  return null;
+}
 
 function qPoly(pts, dx, dy, col) {
   g.beginPath();
@@ -548,9 +605,8 @@ function qMark(kind, dx, dy, col) {
   }
 }
 
-// y = 卡片顶端。坐标与固件 ui.cpp 的 Q_CARD_H / Q_BAR_Y / apply_quota 对齐：
-// 卡 412×98 圆角 18，chip 在 (16,14) 40×40，名字 x=70，百分比右对齐贴内边距 16，
-// 进度条 (16, 74) 380×8 圆角 4。
+// y = 卡片顶端。与固件对齐：卡 412×98，chip (16,14) 40×40，不写名字（图标认家），
+// 副标题 18 号在原标题位 (70,22)，百分比右上，进度条 (16,74)。
 function qRow(q, y) {
   const pct = Math.round(q.pct ?? -1);
   const idc = identCol(q);
@@ -558,48 +614,52 @@ function qRow(q, y) {
   // 真机拿到的是 fv/fs（wire 上的 v/s），这里用同一对，副标题才不会只在一端对
   const val = q.fv || q.value || '';
   const sb  = q.fs || q.sub || '';
-  const sub = (pct < 0 || !val) ? sb
-            : (sb.indexOf(val) >= 0 || !sb) ? (sb || val)
-            : val + '  ·  ' + sb;
+  const pctStr = pct >= 0 ? (pct + '%') : '';
+  const valShow = (pctStr && val === pctStr) ? '' : val;
+  const sub = (pct < 0 || !valShow) ? (sb || valShow)
+            : (sb.indexOf(valShow) >= 0 || !sb) ? (sb || valShow)
+            : valShow + '  ·  ' + sb;
 
   g.fillStyle = '#0E0E0E';
   rrect(QX, y, QW, 98, 18); g.fill();
 
-  g.fillStyle = hexA(idc, .2);
-  g.beginPath(); g.arc(QX + 36, y + 34, 20, 0, Math.PI * 2); g.fill();
-  const kind = Q_MARK[(q.name || '').trim().toUpperCase()];
-  if (kind) qMark(kind, QX + 16, y + 14, idc);
-  else stxt((q.name || '?').trim().charAt(0).toUpperCase(), QX + 36, y + 41, 16, idc, 'center', 600);
-
-  stxt(sEll(q.name || '', 190, 16, 600), QX + 70, y + 27, 16, '#EDEDED', 'left', 600);
+  const bim = brandIcon(q.name);
+  if (bim && bim.complete && bim.naturalWidth) {
+    g.drawImage(bim, QX + 22, y + 20, 28, 28);
+  } else {
+    g.fillStyle = hexA(idc, .2);
+    g.beginPath(); g.arc(QX + 36, y + 34, 20, 0, Math.PI * 2); g.fill();
+    const kind = Q_MARK[(q.name || '').trim().toUpperCase()];
+    if (kind) qMark(kind, QX + 16, y + 14, idc);
+    else stxt((q.name || '?').trim().charAt(0).toUpperCase(), QX + 36, y + 41, 16, idc, 'center', 600);
+  }
 
   if (pct < 0) {                       // 余额型：没有分母，用数字本身说话，垂直居中
-    // 符号（¥/$）用 15px 小字贴在数字左边：Montserrat 没有 U+00A5，
-    // 24px 直接画会出空心方块；拆开画也更像正经价格排版。
+    // 符号（¥/$）小字贴数字左边；金额跟固件一样用 32 号大字。
     const m = /^[^0-9+\-]*/.exec(val || '');
     const pre = m ? m[0] : '';
     const num = (val || '').slice(pre.length) || '--';
-    sf(20, 500);
+    sf(32, 600);
     const nw = g.measureText(num).width;
     if (pre) {
-      sf(15, 500);
+      sf(16, 500);
       const pw = g.measureText(pre).width + 2;
-      stxt(pre, QR - 16 - nw - pw, y + 57, 15, '#B6BBC2', 'left', 500);
+      stxt(pre, QR - 16 - nw - pw, y + 58, 16, '#B6BBC2', 'left', 500);
     }
-    stxt(num, QR - 16, y + 57, 20, '#B6BBC2', 'right', 500);
+    stxt(num, QR - 16, y + 58, 32, '#F5F5F5', 'right', 600);
   } else {
     stxt(pct + '%', QR - 16, y + 32, 28, '#F5F5F5', 'right', 600);
   }
 
-  stxt(sEll(sub, 326, 12), QX + 70, y + 54, 12, '#7E848D');
+  // 去掉名字后这行是主文：18 + 正文白，不再用次要灰。
+  stxt(sEll(sub, 220, 18), QX + 70, y + 38, 18, '#F5F5F5');
 
-  if (pct >= 0) {
-    g.fillStyle = '#1C1C1E';
-    rrect(QX + 16, y + 74, QW - 32, 8, 4); g.fill();
-    if (pct > 0) {
-      g.fillStyle = sev;
-      rrect(QX + 16, y + 74, Math.max(8, (QW - 32) * Math.min(100, pct) / 100), 8, 4); g.fill();
-    }
+  // 余额没有分母，不填进度（填了就是编百分比）。暗轨留着，三张卡同一条底边。
+  g.fillStyle = '#1C1C1E';
+  rrect(QX + 16, y + 74, QW - 32, 8, 4); g.fill();
+  if (pct > 0) {
+    g.fillStyle = sev;
+    rrect(QX + 16, y + 74, Math.max(8, (QW - 32) * Math.min(100, pct) / 100), 8, 4); g.fill();
   }
 }
 
@@ -647,7 +707,7 @@ function pomoReset() {
 
 function drawPomo() {
   stxt('POMODORO', QX, 84, 10, '#6B7280', 'left', 500);
-  stxt('CYCLE ' + pomo.done, QR, 84, 10, '#3F444B', 'right', 500);
+  stxt('CYCLE ' + pomo.done, QR, 84, 10, '#6B7280', 'right', 500);
 
   const cx = 240, cy = 240, R = 141, LW = 14;
 
@@ -678,9 +738,9 @@ function drawPomo() {
   else if (pomo.fresh)              hint = pomo.st === 'break' ? 'focus done  ·  start the break'
                                                              : 'break done  ·  start the next one';
   else                              hint = 'tap to resume  ·  hold to reset';
-  stxt(hint, 240, 413, 12, '#6B7280', 'center');
+  stxt(hint, 240, 413, 12, '#9CA3AF', 'center');
 
-  dots(6, 1);
+  dots(7, 1);
 }
 
 // ---- 页 0 · WATER：喝水提醒就是这一页 ----
@@ -695,54 +755,93 @@ function waterReset() {
 }
 
 function drawWater() {
-  stxt('WATER', QX, 84, 10, '#6B7280', 'left', 500);
-  stxt(water.every ? 'EVERY ' + water.every + ' MIN' : 'OFF', QR, 84, 10, '#3F444B', 'right', 500);
+  // 不写 WATER / EVERY / CUPS TODAY：大数字就是杯数，间隔并进状态行（对齐固件）。
+  const CUP_X = 216, CUP_W = 48, CUP_TOP = 104, CUP_BOT = 184, FILL_MAX = 8;
 
-  // 一杯水：细线勾的玻璃杯 + 两道水面（与固件 build_water 同坐标）
+  // 杯内水面高度跟今日杯数走（0=空，8 杯封顶）
+  let n = Math.min(FILL_MAX, Math.max(0, water.cups | 0));
+  if (n > 0) {
+    const maxH = CUP_BOT - CUP_TOP;
+    let h = Math.max(8, Math.floor(maxH * n / FILL_MAX));
+    const y = CUP_BOT - h;
+    g.fillStyle = 'rgba(56,189,248,0.5)';
+    g.fillRect(CUP_X, y, CUP_W, h);
+    g.strokeStyle = WCOL; g.lineWidth = 2; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(CUP_X + 1, y); g.lineTo(CUP_X + CUP_W - 1, y); g.stroke();
+  }
+
+  // 玻璃杯轮廓（后画，压在水面上）
   g.strokeStyle = WCOL; g.lineWidth = 2; g.lineCap = 'round';
   g.beginPath();
   g.moveTo(203, 96); g.lineTo(275, 96); g.lineTo(265, 188); g.lineTo(213, 188); g.closePath();
   g.stroke();
-  g.beginPath(); g.moveTo(210, 148); g.lineTo(268, 148); g.stroke();
-  g.beginPath(); g.moveTo(212, 166); g.lineTo(266, 166); g.stroke();
   g.lineCap = 'butt';
 
-  stxt(String(water.cups), 240, 228, 48, '#F5F5F5', 'center', 600);
-  stxt('CUPS TODAY', 240, 258, 12, '#6B7280', 'center');
+  g.textBaseline = 'top';
+  stxt(String(water.cups), 240, 210, 48, '#F5F5F5', 'center', 600);
 
   let state;
   if (water.open)         state = 'TIME TO DRINK';
   else if (!water.every)  state = 'reminders are off';
-  else                    state = 'next reminder in ' + water.every + 'm';
-  stxt(state, 240, 308, 20, water.open ? WCOL : '#6B7280', 'center');
+  else                    state = 'every ' + water.every + ' min · next in ' + water.every + 'm';
+  stxt(state, 240, 280, 20, water.open ? WCOL : '#9CA3AF', 'center');
 
+  // 提示抬到 16 + 正文色：整页可点，这一行是唯一 affordance
   let hint;
   if (water.resetAt && Date.now() - water.resetAt < 1500) hint = 'count cleared - starting over';
   else if (water.open)    hint = 'tap to log a cup';
   else if (water.every)   hint = 'tap to log a cup  ·  hold to reset';
-  else                    hint = 'give yourself a nudge: ' + water.every + ' min';
-  stxt(hint, 240, 354, 12, '#6B7280', 'center');
+  else                    hint = 'give yourself a nudge: 45 min';
+  stxt(hint, 240, 340, 16, '#F5F5F5', 'center');
+  g.textBaseline = 'alphabetic';
 
-  dots(6, 0);
+  dots(7, 0);
 }
 
 function drawQuota() {
   const items = (st.quota && st.quota.items) || [];
 
-  stxt('QUOTA', QX, 84, 10, '#6B7280', 'left', 500);
-  stxt('USED', QR, 84, 10, '#3F444B', 'right', 500);
+  // 自己用：不写 QUOTA / USED，卡本身已经说明一切（跟固件 build_quota 对齐）
 
   if (!items.length) {
-    stxt('waiting for the bridge…', QX + QW / 2, 272, 13, '#4B5563', 'center');
+    stxt('waiting for the bridge…', QX + QW / 2, 272, 13, '#9CA3AF', 'center');
   } else {
-    // 一家一张卡：图元 + 名字 + 大号百分比 + 粗进度条（108 起，卡高 98，间距 8）
-    items.slice(0, 3).forEach((q, i) => qRow(q, 108 + i * 106));
+    // 一家一张卡：图元 + 名字 + 大号百分比 + 粗进度条（92 起，卡高 98，间距 8）
+    items.slice(0, 3).forEach((q, i) => qRow(q, 92 + i * 106));
   }
 
   qNav(2);
 }
 
-// ---- 已配对：左右滑动的四页 ----
+// ---- 已配对：左右滑动的七页 ----
+function fmtDaySecs(sec) {
+  sec = Math.max(0, sec | 0);
+  if (sec >= 3600) return Math.floor(sec / 3600) + 'h ' + String(Math.floor((sec % 3600) / 60)).padStart(2, '0') + 'm';
+  if (sec >= 60) return Math.floor(sec / 60) + 'm';
+  return sec + 's';
+}
+
+function drawStats() {
+  // 不写 TODAY：跟固件一样，卡顶 TASKS/TIME 本身就是标题。
+  const d = st.day || {};
+  const cards = [
+    ['TASKS', String(d.tasks ?? 0), 'sessions seen'],
+    ['TIME', fmtDaySecs(d.secs || 0), 'agent runtime'],
+    ['TOOLS', String(d.tools ?? 0), 'tool / step calls'],
+    ['LONGEST', fmtDaySecs(d.longest || 0), 'single run'],
+  ];
+  const gap = 12, cw = (QW - gap) / 2, ch = 156, y0 = 84;
+  cards.forEach((c, i) => {
+    const col = i % 2, row = (i / 2) | 0;
+    const x = QX + col * (cw + gap), y = y0 + row * (ch + gap);
+    g.fillStyle = '#0E0E0E'; rrect(x, y, cw, ch, 18); g.fill();
+    stxt(c[0], x + 16, y + 30, 16, '#9CA3AF');
+    stxt(c[1], x + 16, y + 78, 28, '#F5F5F5', 'left', 600);
+    stxt(c[2], x + 16, y + 128, 14, '#9CA3AF');
+  });
+  dots(7, 4);
+}
+
 const ROWS = [
   ['WiFi',   () => ui.ssid || '-'],
   ['Address',() => ui.ip],
@@ -758,42 +857,43 @@ function drawDevices() {
     const y = 92 + i * 56;
     g.fillStyle = '#0E0E0E';
     rrect(34, y, 412, 46, 12); g.fill();
-    stxt(r[0], 50, y + 29, 14, '#6B7280');
+    stxt(r[0], 50, y + 29, 14, '#9CA3AF');
     stxt(sEll(r[1](), 240, 14), 430, y + 29, 14, '#F5F5F5', 'right');
   });
-  dots(6, 4);
+  dots(7, 5);
 }
 
 function drawSettings() {
   stxt('SETTINGS', QX, 84, 10, '#6B7280', 'left', 500);
 
-  stxt('Brightness', 42, 96, 14, '#6B7280');
+  stxt('Brightness', 42, 96, 14, '#9CA3AF');
   stxt(Math.round(ui.bright / 255 * 100) + '', 380, 96, 14, '#F5F5F5', 'right');
   g.fillStyle = '#141414'; rrect(42, 128, 396, 6, 3); g.fill();
   g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 128, 396 * ui.bright / 255, 6, 3); g.fill();
   g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 131, 7, 0, 7); g.fill();
 
   // 喝水提醒：整行可点，30 / 45 / 60 / off 循环（设备上没有下拉框）
-  stxt('Water', 42, 156, 14, '#6B7280');
+  stxt('Water', 42, 156, 14, '#9CA3AF');
   stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 156, 14, '#F5F5F5', 'right');
 
   [['Forget WiFi', 42], ['Reboot', 248]].forEach(([label, x]) => {
-    g.fillStyle = '#141414'; rrect(x, 176, 190, 48, 14); g.fill();
-    stxt(label, x + 95, 205, 14, 'rgba(255,255,255,.82)', 'center', 500);
+    g.strokeStyle = '#4B5563'; g.lineWidth = 1;
+    rrect(x + 0.5, 176.5, 189, 47, 14); g.stroke();
+    stxt(label, x + 95, 205, 14, '#9CA3AF', 'center', 500);
   });
 
   // OTA：设备主动来电脑拉固件（firmware/src/net.cpp 的 ota_run）
   g.fillStyle = '#141414'; rrect(42, 232, 396, 40, 14); g.fill();
   stxt('Update firmware', 56, 257, 14, '#F5F5F5');
-  stxt('tap to install', 438, 259, 12, '#6B7280', 'right');
+  stxt('tap to install', 438, 259, 12, '#9CA3AF', 'right');
 
   g.fillStyle = '#0E0E0E'; rrect(42, 284, 396, 112, 16); g.fill();
   stxt('AgentDeck', 62, 300, 14, '#F5F5F5');
-  stxt('firmware 0.3.1', 62, 322, 12, '#6B7280');
-  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 342, 12, '#6B7280');
-  stxt('bridge :8788   device :80', 62, 362, 12, '#4B5563');
+  stxt('firmware 0.3.1', 62, 322, 12, '#9CA3AF');
+  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 342, 12, '#9CA3AF');
+  stxt('bridge :8788   device :80', 62, 362, 12, '#9CA3AF');
 
-  dots(6, 5);
+  dots(7, 6);
 }
 
 // ---- 详情页：点开一条会话 ----
@@ -829,38 +929,35 @@ function wrapText(text, maxPx, size) {
 }
 
 function drawDetail(d) {
-  const col = C[d.s] || C.off;
-
   stxt('DETAIL', QX, 38, 12, '#6B7280');
-  stxt((WORD[d.s] || '-') + '   ' + mmss(d.e || 0), QR, 38, 12, '#6B7280', 'right');
+  // 跟固件一样：状态停在电池左边（BAT_X=288），别和 78% 抢位
+  stxt((WORD[d.s] || '-') + '   ' + mmss(d.e || 0), 276, 38, 12, '#9CA3AF', 'right');
   g.fillStyle = 'rgba(255,255,255,.06)'; g.fillRect(QX, 62, QW, 1);
 
   stxt(sEll(d.label || '-', QW, 20, 600), QX, 103, 20, '#F5F5F5', 'left', 600);
 
-  const body = d.dx || d.d || '(no detail)';
-  const lines = wrapText(body, QW, 16);
-  lines.slice(0, 9).forEach((ln, i) => stxt(ln, QX, 143 + i * 24, 16, '#D6D9DE'));
+  // console：可滚动区约 y118~388（270px）。预览一屏约 9 行，取最后 9 行对齐全屏底部；
+  // FAIL/ERROR 行红色。真机用手滑看更早的行。
+  const body = d.dx || d.d || '(no log yet)';
+  const raw = String(body).split(/\r?\n/).filter((ln, i, a) => ln || i < a.length - 1);
+  const lines = raw.slice(-9);
+  const top = 388 - Math.max(lines.length, 1) * 28 + 14;
+  lines.forEach((ln, i) => {
+    const bad = ln.includes('  FAIL') || ln.includes('  ERROR');
+    stxt(ln, QX, top + i * 28, 14, bad ? '#EF4444' : '#D6D9DE');
+  });
 
-  const foot = [d.a, d.n ? 'step ' + d.n : '', d.m, d.x].filter(Boolean).join('  ·  ');
-  stxt(sEll(foot, QW, 12), QX, 408, 12, '#6B7280');
-  stxt('tap anywhere to close', 240, 452, 12, '#4B5563', 'center');
+  const foot = [d.a, d.n ? 'step ' + d.n : '', d.m].filter(Boolean).join('  ·  ');
+  stxt(sEll(foot, QW, 12), QX, 408, 12, '#9CA3AF');
+  stxt('tap anywhere to close', 240, 452, 12, '#9CA3AF', 'center');
 }
 
 function drawTasks() {
-  if (st.total > 1) {
-    stxt(st.total + ' agent' + (st.total === 1 ? '' : 's'), QX, 84, 12, '#9CA3AF');
-    if (st.needs > 0)
-      stxt(st.needs + ' NEED' + (st.needs === 1 ? 'S' : '') + ' YOU', QR, 84, 12,
-           '#F59E0B', 'right', 600);
-    drawList();
-  } else {
-    stxt(sEll((st.sessions[0] || {}).label || 'TASKS', 250, 12), QX, 84, 12, '#9CA3AF');
-    if (st.needs > 0)
-      stxt(st.needs + ' NEED' + (st.needs === 1 ? 'S' : '') + ' YOU', QR, 84, 12,
-           '#F59E0B', 'right', 600);
-    drawSingle();
-  }
-  dots(6, 3);
+  // 有任务就走列表（和固件 listMode = shown>=1 一致）；空态才大圆环。
+  // 右上角不写 "N NEEDS YOU"：行内状态词已经是 NEEDS YOU。
+  if ((st.sessions || []).length >= 1) drawList();
+  else drawSingle();
+  dots(7, 3);
 }
 
 // ---- 离线时钟页 ----
@@ -889,7 +986,7 @@ async function loadWeatherPreview() {
     wxNow = { t: t, c: c, at: Date.now() };
     return;
   }
-  const w = st.wx || { la: 31.22, lo: 121.46, city: 'Shanghai' };
+  const w = st.wx || { la: 24.48, lo: 118.09, city: 'Xiamen' };
   try {
     const r = await fetch('https://api.open-meteo.com/v1/forecast?latitude=' + w.la +
                           '&longitude=' + w.lo + '&current=temperature_2m,weather_code');
@@ -918,19 +1015,19 @@ function drawClock() {
   stxt(WD[d.getDay()] + ' ' + d.getDate() + ' ' + MO[d.getMonth()], 240, 182, 16,
        '#9CA3AF', 'center');
 
-  const w = st.wx || { city: 'Shanghai' };
+  const w = st.wx || { city: 'Xiamen' };
   if (wxNow) {
     stxt(Math.round(wxNow.t) + '°C  ' + wmoWord(wxNow.c), 240, 247, 20, '#F5F5F5', 'center');
     const mins = Math.max(0, Math.round((Date.now() - wxNow.at) / 60000));
     stxt((w.city || '') + '  ·  weather ' + (mins < 2 ? 'just now' : mins + 'm ago'),
-         240, 283, 12, '#6B7280', 'center');
+         240, 283, 12, '#9CA3AF', 'center');
   } else {
     stxt('looking for weather…', 240, 247, 20, '#F5F5F5', 'center');
-    stxt(w.city || '—', 240, 283, 12, '#6B7280', 'center');
+    stxt(w.city || '—', 240, 283, 12, '#9CA3AF', 'center');
   }
 
   // 设备上是"距上一帧多久"，预览里没有这个概念，就写死一句同样的提示
-  stxt('no pc  ·  tap to see the last screen', 240, 449, 12, '#4B5563', 'center');
+  stxt('no pc  ·  tap to see the last screen', 240, 449, 12, '#9CA3AF', 'center');
 }
 
 function draw() {
@@ -951,7 +1048,8 @@ function draw() {
     else if (ui.page === 1) drawPomo();
     else if (ui.page === 2) drawQuota();
     else if (ui.page === 3) drawTasks();
-    else if (ui.page === 4) drawDevices();
+    else if (ui.page === 4) drawStats();
+    else if (ui.page === 5) drawDevices();
     else                    drawSettings();
 
     // 详情页盖在最上层：和固件一样，它是一整屏遮罩，不是第五个滑动页
@@ -989,23 +1087,24 @@ const DEMO_SESSION = {
 // 截图直接公开不合适；只在预览里生效，正常打开还是走 /state 的真数据。
 const FAKE = new URLSearchParams(location.search).get('fake') === '1';
 const FAKE_STATE = {
-  agg: 'work', total: 3, needs: 1, connected: true,
+  agg: 'wait', total: 3, needs: 1, connected: true,
   sessions: [
+    { label: '设置页加自动保存', s: 'wait', a: 'SHELL',
+      d: 'firmware\\flash.cmd COM9', e: 96, n: 4,
+      m: 'gpt-5', x: '', sid: 'e5f6a7b8', ag: 'cu' },
     { label: 'photo-dedup', s: 'work', a: 'SHELL',
       d: 'python -m pytest tests/test_verify.py -q', e: 412, n: 12,
-      m: 'opus-4.5', x: '', sid: 'a1b2c3d4', ag: 'cu' },
-    { label: '设置页加自动保存', s: 'wait', a: '等你确认',
-      d: '这个 diff 可以写进 ui.cpp 吗？', e: 96, n: 4,
-      m: 'gpt-5', x: '', sid: 'e5f6a7b8', ag: 'ds' },
-    { label: '整理构建文档', s: 'work', a: '编辑 docs/setup.md',
+      m: 'opus-4.5', x: '', sid: 'a1b2c3d4', ag: 'wb' },
+    { label: '整理构建文档', s: 'stale', a: 'THINKING',
       d: '补一节“换电脑怎么搭环境”', e: 73, n: 2,
-      m: 'sonnet-4.5', x: '', sid: 'c9d0e1f2', ag: 'wb' },
+      m: 'sonnet-4.5', x: '', sid: 'c9d0e1f2', ag: 'ds' },
   ],
   quota: { connected: true, items: [
     { name: 'CURSOR',    pct: 57, value: '57%',           sub: 'resets in 4d 20h' },
     { name: 'WORKBUDDY', pct: 34, value: '101.4k / 300k', sub: 'context · fullest of 2 sessions' },
-    { name: 'DSH',       pct: -1, value: '¥8.54',         sub: 'balance · available' },
+    { name: 'DEEPSEEK',  pct: -1, value: '¥8.54',         sub: 'balance · available' },
   ] },
+  day: { tasks: 7, secs: 9420, tools: 128, longest: 2145 },
 };
 const DEMO_QUOTA = (() => {
   if (!DEMO) return null;
@@ -1025,7 +1124,7 @@ const DEMO_QUOTA = (() => {
         sub:'resets in 4d 20h', ok:true },
       { id:'workbuddy', name:'WORKBUDDY', pct:34, value:'101.4k / 300k',
         sub:'context · fullest of 2 sessions', ok:true },
-      { id:'dsh', name:'DSH', pct:-1, value:'¥8.54',
+      { id:'dsh', name:'DEEPSEEK', pct:-1, value:'¥8.54',
         sub:'balance · available', ok:true },
     ],
     hist, ts: Date.now() / 1000, warn: {},
@@ -1087,7 +1186,7 @@ cv.addEventListener('pointerup', e => {
       water.cups++; water.open = false; return;
     }
     if (ui.page === 1) { pomoTap(); return; }   // 番茄钟：整页都是按钮
-    if (ui.page === 5) {                        // 设置页：点 Water 那行换节奏
+    if (ui.page === 6) {                        // 设置页：点 Water 那行换节奏
       const p = canvasPoint480(e);
       if (p.y >= 146 && p.y <= 176) {
         const seq = [30, 45, 60, 0];
@@ -1108,11 +1207,11 @@ cv.addEventListener('pointerup', e => {
   }
 
   if (detail) { detail = null; return; }
-  ui.page = Math.max(0, Math.min(5, ui.page + (dx < 0 ? 1 : -1)));
+  ui.page = Math.max(0, Math.min(6, ui.page + (dx < 0 ? 1 : -1)));
 });
 addEventListener('keydown', e => {
   if (!ui.paired) return;
-  if (e.key === 'ArrowRight') ui.page = Math.min(5, ui.page + 1);
+  if (e.key === 'ArrowRight') ui.page = Math.min(6, ui.page + 1);
   if (e.key === 'ArrowLeft')  ui.page = Math.max(0, ui.page - 1);
 });
 
@@ -1122,7 +1221,8 @@ async function pollState() {
     st = await r.json();
     lastOk = Date.now();     // 能拿到 /state = 电脑连着，胶囊看的是这个时间
   } catch (e) {
-    st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] } };
+    st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] },
+           day:{ tasks:0, secs:0, tools:0, longest:0 } };
   }
   if (FAKE) { st = JSON.parse(JSON.stringify(FAKE_STATE)); lastOk = Date.now(); }
   if (DEMO_QUOTA) st.quota = DEMO_QUOTA;
@@ -1132,7 +1232,7 @@ async function pollState() {
   if (SHOW_DETAIL && !detailAuto) { detail = (st.sessions || [])[0] || null; detailAuto = true; }
   if (SHOW_CLOCK && !wxAsked) loadWeatherPreview();
   try {
-    document.getElementById('dot').className = 'dot' + (linkPill()[0] === 'OFFLINE' ? ' off' : '');
+    document.getElementById('dot').className = 'dot' + (linkPill()[0] === '掉线' ? ' off' : '');
     document.getElementById('v-agg').textContent = DEMO ? 'demo' : st.agg;
     document.getElementById('v-total').textContent = st.total;
     document.getElementById('v-needs').textContent = st.needs;
@@ -1244,7 +1344,7 @@ async function pollDevices() {  try {
 }
 
 /* ---------- 设备形态演示：配对页 / 三页滑动 ---------- */
-const PAGE_NAME = ['Water', 'Pomodoro', 'Quota', 'Tasks', 'Devices', 'Settings'];
+const PAGE_NAME = ['Water', 'Pomodoro', 'Quota', 'Tasks', 'Stats', 'Devices', 'Settings'];
 
 function syncUiPanel() {
   document.getElementById('v-page').textContent = ui.paired ? PAGE_NAME[ui.page] : 'Pair';
@@ -1260,7 +1360,7 @@ document.getElementById('v-toggle').onclick = () => {
 
 document.getElementById('v-next').onclick = () => {
   if (!ui.paired) return;
-  ui.page = (ui.page + 1) % 6;
+  ui.page = (ui.page + 1) % 7;
   syncUiPanel();
 };
 
