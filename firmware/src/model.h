@@ -10,9 +10,10 @@
 #define BUDDY_ACTION_LEN 16
 #define BUDDY_DETAIL_LEN 128
 #define BUDDY_MODEL_LEN  40
-// 详情页的正文：wire 的 st 帧只带 40 字符（列表够用），点开某条会话才回一帧
-// dt，带完整原文。180 字节 ≈ 60 个汉字，够放下一条命令或一句提示。
-#define BUDDY_DETAIL_TEXT 180
+// 详情页 console：可滚动，最多 24 行。点开才回一帧 dt。
+// 24 × ~55 字 + 换行 ≈ 1400；跟 bridge DETAIL_LOG_CHARS / LOG_LINES 对齐。
+#define BUDDY_DETAIL_LOG_N  24
+#define BUDDY_DETAIL_TEXT   1400
 // 会话 id：桥接只发前 8 位（够区分一屏 4 条），这里留一点余量
 #define BUDDY_SID_LEN 12
 
@@ -32,7 +33,9 @@
 #define BUDDY_CLOCK_MS  120000UL
 #define BUDDY_SNOOZE_MS 60000UL
 
-// 状态枚举必须与 bridge 的 S_* / 虚拟屏的 C 表一致
+// 状态枚举必须与 bridge 的 S_* / 虚拟屏的 C 表一致。
+// BS_STALE：会话还在、只是一阵没事件——以前不认识 "stale" 会掉进 default→OFFLINE，
+// 用户以为掉线了；其实只是安静了。
 enum BState : uint8_t {
   BS_OFF = 0,
   BS_IDLE,
@@ -41,6 +44,7 @@ enum BState : uint8_t {
   BS_WAIT,
   BS_DONE,
   BS_ERR,
+  BS_STALE,
 };
 
 struct Session {
@@ -102,6 +106,13 @@ struct Buddy {
   char     d_note[BUDDY_DETAIL_LEN];
   uint16_t d_step;
   uint32_t d_elapsed;
+
+  // 今日统计（桥接自然日累加，跨天清零）。day_on=false 表示还没收到过。
+  bool     day_on;
+  uint16_t day_tasks;
+  uint32_t day_secs;
+  uint16_t day_tools;
+  uint32_t day_longest;
 };
 
 inline uint8_t state_from(const char *v) {
@@ -112,6 +123,7 @@ inline uint8_t state_from(const char *v) {
   if (!strcmp(v, "wait"))  return BS_WAIT;
   if (!strcmp(v, "done"))  return BS_DONE;
   if (!strcmp(v, "err"))   return BS_ERR;
+  if (!strcmp(v, "stale")) return BS_STALE;
   return BS_OFF;
 }
 
@@ -123,11 +135,14 @@ inline const char *state_word(uint8_t st) {
     case BS_WAIT:  return "NEEDS YOU";
     case BS_DONE:  return "DONE";
     case BS_ERR:   return "ERROR";
+    case BS_STALE: return "安静";
     default:       return "OFFLINE";
   }
 }
 
-// 与设计文档同一套色值：idle 蓝 / think 紫 / work 青 / wait 琥珀 / done 绿 / err 红 / off 灰
+// idle 蓝 / think 紫 / work 青 / wait 琥珀 / done 绿 / err+off 红。
+// 「安静」用次要灰 #9CA3AF，不用 #4B5563：状态词自己要能读，
+// 安静靠「不是青、也不是琥珀」跟在跑 / 等你分开。掉线是另一件事，看顶栏胶囊。
 inline uint32_t state_hex(uint8_t st) {
   switch (st) {
     case BS_IDLE:  return 0x3B82F6;
@@ -136,6 +151,7 @@ inline uint32_t state_hex(uint8_t st) {
     case BS_WAIT:  return 0xF59E0B;
     case BS_DONE:  return 0x22C55E;
     case BS_ERR:   return 0xEF4444;
-    default:       return 0x6B7280;
+    case BS_STALE: return 0x9CA3AF;
+    default:       return 0xEF4444;
   }
 }

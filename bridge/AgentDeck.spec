@@ -11,7 +11,12 @@ a = Analysis(
     ['app.py'],
     pathex=['.'],
     binaries=[],
-    datas=[('virtual_screen.html', '.')],
+    datas=[
+        ('virtual_screen.html', '.'),
+        ('assets/icon_cursor.png', 'assets'),
+        ('assets/icon_workbuddy.png', 'assets'),
+        ('assets/icon_dsh.png', 'assets'),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

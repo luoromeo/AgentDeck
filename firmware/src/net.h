@@ -125,7 +125,7 @@ bool net_has_wifi();
 // 只在"电脑已经安静 30 秒"之后才去取：正常使用时不要去占用射频和 loop 时间。
 // ---------------------------------------------------------------------------
 #define WX_EVERY_MS   1800000UL   // 成功之后 30 分钟再取
-#define WX_RETRY_MS   60000UL     // 失败之后 1 分钟重试
+#define WX_RETRY_MS   300000UL    // 失败之后 5 分钟再试（HTTPClient 会卡死 server）
 #define WX_QUIET_MS   30000UL     // 电脑安静这么久才去取（也才可能显示时钟页）
 
 struct WxInfo {
@@ -138,6 +138,8 @@ struct WxInfo {
 };
 
 const WxInfo *net_wx();
+// 立刻拉一次天气（`#wx` 调试 / 安静后的 tick）。成功则 wx.ok=true。
+bool net_wx_fetch_now();
 
 // 电脑捎来的地点；变了才落盘并立刻重取
 void net_set_location(float lat, float lon, const char *city);

@@ -11,10 +11,127 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <cerrno>
 #include <esp_random.h>
+#include <lwip/sockets.h>
 #include <mbedtls/sha256.h>
 
-static WebServer  server(80);
+// ---------------------------------------------------------------------------
+// TCP TIME_WAIT / PCB 耗尽（桥接 1Hz 推送）：
+//
+// 预编译 lwIP：MSL=60s → TIME_WAIT≈120s，PCB=16，SO_LINGER 未编译。
+// 短连接若由设备先关，十几次就把 :80 accept 堵死（ping 仍通）。
+//
+// 资料（igrr、MicroPython #12819/#15844）：
+//   1) 客户端先关 → 服务端不进 TIME_WAIT；
+//   2) 或长连接复用，根本不每秒新开 TCP；
+//   3) 本核 connected() 不认 recv()==0 为 FIN，不能靠它等关。
+//
+// 做法：send_json 回 Connection: keep-alive；DeckWebServer 响应后留在
+// WAIT_READ 等下一请求。短连接（close）才走 WAIT_CLOSE + recv()==0。
+// ---------------------------------------------------------------------------
+static bool peer_fin(NetworkClient &c) {
+  int fd = c.fd();
+  if (fd < 0) return true;
+  char b;
+  int n = ::recv(fd, &b, 1, MSG_DONTWAIT | MSG_PEEK);
+  // n==0：对端发了 FIN。不要看 errno——很多栈在 FIN 时 errno 仍是旧值。
+  if (n == 0) return true;
+  if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINPROGRESS)
+    return true;
+  return false;
+}
+
+// keep-alive 空闲多久没下一请求就收掉（桥接 1Hz，5s 足够容一次漏拍）。
+static const unsigned long DECK_KEEP_IDLE_MS = 5000;
+// Connection: close 时等对端 FIN 的上限；超时才主动关。
+static const unsigned long DECK_CLOSE_WAIT_MS = 800;
+
+// 本轮响应是否声明了 keep-alive（send_json 写入，handleClient 读完后决定去向）
+static bool g_resp_keepalive = false;
+
+class DeckWebServer : public WebServer {
+public:
+  explicit DeckWebServer(int port = 80) : WebServer(port) {}
+
+  void handleClient() override {
+    if (_currentStatus == HC_NONE) {
+      _currentClient = _server.accept();
+      if (!_currentClient) {
+        if (_nullDelay) delay(1);
+        return;
+      }
+      _currentStatus = HC_WAIT_READ;
+      _statusChange = millis();
+    }
+
+    bool keep = false;
+    bool do_yield = false;
+
+    if (_currentStatus == HC_WAIT_CLOSE) {
+      // 短连接收尾：等电脑 FIN。recv==0 才算数，不信 connected()。
+      if (peer_fin(_currentClient)) {
+        keep = false;
+      } else if (millis() - _statusChange <= DECK_CLOSE_WAIT_MS) {
+        keep = true;
+        do_yield = true;
+      }
+    } else if (peer_fin(_currentClient)) {
+      keep = false;
+    } else {
+      switch (_currentStatus) {
+        case HC_NONE:
+          break;
+        case HC_WAIT_READ:
+          if (_currentClient.available()) {
+            _currentClient.setTimeout(HTTP_MAX_SEND_WAIT);
+            if (_parseRequest(_currentClient)) {
+              _contentLength = CONTENT_LENGTH_NOT_SET;
+              _responseCode = 0;
+              _clearResponseHeaders();
+              g_resp_keepalive = false;
+              if (_chain) {
+                _chain->runChain(*this, [this]() { return _handleRequest(); });
+              } else {
+                _handleRequest();
+              }
+              if (_currentClient.isSSE()) {
+                _currentStatus = HC_WAIT_CLOSE;
+                _statusChange = millis();
+                keep = true;
+              } else if (g_resp_keepalive) {
+                // 同一条 TCP 上下一条：整桥接生命期只占 1 个 PCB
+                _currentStatus = HC_WAIT_READ;
+                _statusChange = millis();
+                keep = true;
+              } else {
+                _currentStatus = HC_WAIT_CLOSE;
+                _statusChange = millis();
+                keep = true;
+              }
+            }
+          } else if (millis() - _statusChange <= DECK_KEEP_IDLE_MS) {
+            keep = true;
+            do_yield = true;
+          }
+          break;
+        case HC_WAIT_CLOSE:
+          break;
+      }
+    }
+
+    if (!keep) {
+      _currentClient = NetworkClient();
+      _currentStatus = HC_NONE;
+      _currentUpload.reset();
+      _currentRaw.reset();
+      g_resp_keepalive = false;
+    }
+    if (do_yield) yield();
+  }
+};
+
+static DeckWebServer server(80);
 static Preferences prefs;
 static NetInfo    info = {};
 static net_frame_cb   on_frame = nullptr;
@@ -46,6 +163,7 @@ static char     g_try_ssid[33] = "";
 static char     g_try_pwd[64]  = "";
 static bool     g_ever_up      = false; // 这次开机有没有真连上过（决定要不要退回热点）
 static uint32_t g_last_up      = 0;     // 最后一次连上的时刻（判断"掉线多久算真掉线"）
+static uint32_t g_ap_at        = 0;     // SoftAP 起来的时刻：太年轻时扫必 -2
 
 // 给屏幕用的热点表：原始结果按 -1 下标过滤/去重/排序后的索引
 static int      g_ap_map[NET_MAX_AP];
@@ -78,9 +196,27 @@ static String json_esc(const String &s) {
 }
 
 static void send_json(int code, const String &body) {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(code, "application/json", body);
+  // 不用 WebServer::send()：它在 _prepareHeader 里写死 Connection: close，
+  // keep-alive 复用会被掐掉。自己写头，桥接才能把 1Hz 推送压在同一条 TCP 上。
+  NetworkClient cl = server.client();
+  const char *reason =
+      (code == 200) ? "OK" :
+      (code == 401) ? "Unauthorized" :
+      (code == 400) ? "Bad Request" : "Error";
+  char head[220];
+  int n = snprintf(
+      head, sizeof(head),
+      "HTTP/1.1 %d %s\r\n"
+      "Content-Type: application/json\r\n"
+      "Content-Length: %u\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "Cache-Control: no-store\r\n"
+      "Connection: keep-alive\r\n"
+      "\r\n",
+      code, reason, (unsigned)body.length());
+  if (n > 0) cl.write((const uint8_t *)head, (size_t)n);
+  if (body.length()) cl.write((const uint8_t *)body.c_str(), body.length());
+  g_resp_keepalive = true;
 }
 
 static void send_err(int code, const char *err, const char *msg) {
@@ -149,6 +285,7 @@ static void ap_on() {
   snprintf(info.ap_ssid, sizeof(info.ap_ssid), "AgentDeck-%02X%02X", mac[4], mac[5]);
   WiFi.softAP(info.ap_ssid, "buddy1234");
   info.ap = true;
+  g_ap_at = millis();
   Serial.printf("[net] ap %s  %s\n", info.ap_ssid, WiFi.softAPIP().toString().c_str());
 }
 
@@ -159,6 +296,8 @@ static void sta_try() {
   g_sta_tried = true;
   WiFi.mode(info.ap ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname("agentdeck");
+  // 见 net_tick 里 sta up 处注释：server 模式必须关 modem sleep
+  WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(), pwd.c_str());
   strncpy(info.ssid, ssid.c_str(), sizeof(info.ssid) - 1);
   Serial.printf("[net] sta -> %s\n", ssid.c_str());
@@ -350,8 +489,31 @@ void net_wifi_scan_start() {
   // AP_STA 下也能扫；纯 AP 模式没有 STA 射频，扫不到东西
   if (!info.ap && !info.sta) ap_on();
   g_ap_n = -1;                      // 结果表作废，等这轮扫完重建
-  WiFi.scanNetworks(true /*async*/, false /*show_hidden*/, false /*passive*/, 300);
-  Serial.println("[wifi] scan start");
+
+  // 根因（arduino-esp32#8916 + 本机 COM9 实测）：
+  // 1) STA 还在握手 / 连失败后 auto-reconnect 占射频 → esp_wifi_scan_start
+  //    回 ESP_ERR_WIFI_STATE → Arduino 包装成 WIFI_SCAN_FAILED(-2)；
+  // 2) SoftAP 刚起来、或刚 WiFi.disconnect() 后立刻扫，同样 -2。
+  // 复现：开机连旧 SSID(luohouse) 超时开 AP → 配网页 = "scan failed"。
+  // 对策：停掉未完成 STA（保住 SoftAP）→ 等 AP 够老 → disconnect 后再 settle。
+  if (!info.sta) {
+    WiFi.setAutoReconnect(false);
+    if (g_ap_at) {
+      uint32_t age = millis() - g_ap_at;
+      if (age < 1000) delay(1000 - age);   // SoftAP <1s 时扫必失败
+    }
+    WiFi.disconnect(false /*wifioff*/, false /*erase*/);
+    delay(400);                            // disconnect 后也要给射频喘息
+  }
+
+  int16_t r = WiFi.scanNetworks(true /*async*/, false /*show_hidden*/,
+                                false /*passive*/, 300);
+  Serial.printf("[wifi] scan start -> %d\n", (int)r);
+  if (r == WIFI_SCAN_FAILED) {
+    delay(500);
+    r = WiFi.scanNetworks(true, false, false, 300);
+    Serial.printf("[wifi] scan retry -> %d\n", (int)r);
+  }
 }
 
 bool net_wifi_scanning() { return WiFi.scanComplete() == WIFI_SCAN_RUNNING; }
@@ -429,6 +591,7 @@ void net_wifi_apply(const char *ssid, const char *pwd) {
 
   g_wifi_stage = 1;
   g_wifi_to = millis() + 18000;
+  WiFi.setAutoReconnect(true);   // 用户刚选的网，允许掉线重连
   WiFi.begin(g_try_ssid, g_try_pwd);
   Serial.printf("[wifi] trying %s\n", g_try_ssid);
 }
@@ -706,6 +869,10 @@ void net_tick() {
     if (!info.sta) {
       info.sta = true;
       strncpy(info.ssid, WiFi.SSID().c_str(), sizeof(info.ssid) - 1);
+      // 设备是 HTTP server：modem sleep 一开，办公室 AP 几秒后就不给它派包，
+      // 表现是 hello 前 5 秒 200、之后全超时，桥接 pushFail 涨、屏上真 OFFLINE。
+      // 这块屏插着电，省那点射频电不值。
+      WiFi.setSleep(false);
       Serial.printf("[net] sta up %s\n", info.ip);
     }
     info.rssi = (int8_t)WiFi.RSSI();
@@ -719,13 +886,17 @@ void net_tick() {
     // 只在"这次开机从没连上过"时才退：已经连上过的设备偶发掉线不该开热点。
     if (g_sta_tried && !g_ever_up && g_wifi_stage != 1 && !info.ap && millis() - g_boot > 25000) {
       Serial.println("[net] sta timeout -> ap");
-      WiFi.disconnect(true, false);
+      // 关掉 auto-reconnect：否则 AP_STA 起来后还会偷偷去连旧 SSID，
+      // 射频一直 BUSY，配网页扫热点永久 WIFI_SCAN_FAILED。
+      WiFi.setAutoReconnect(false);
+      WiFi.disconnect(false /*wifioff*/, false /*erase*/);
       ap_on();
     }
     // 连过、但掉线超过 1 分钟（换了路由器 / 改了密码）：重新开热点，
     // 至少 192.168.4.1 的网页配网和屏上配网都还能进去
     if (g_ever_up && g_wifi_stage != 1 && !info.ap && g_last_up && millis() - g_last_up > 60000) {
       Serial.println("[net] lost ap for 60s -> ap back");
+      WiFi.setAutoReconnect(false);
       ap_on();
     }
   }
@@ -782,20 +953,20 @@ bool net_ap_mode() { return info.ap && !info.sta; }
 // 取数时机也有讲究：只在电脑安静 30 秒之后才取，正常连着的时候一次都不取，
 // 免得每半小时卡一下 loop（HTTPClient 是阻塞的）。
 static WxInfo   wx = {};
-static float    wx_lat = 31.22f;
-static float    wx_lon = 121.46f;
+static float    wx_lat = 24.48f;
+static float    wx_lon = 118.09f;
 static int8_t   wx_tz  = 8;
-static char     wx_city[24] = "Shanghai";
+static char     wx_city[24] = "Xiamen";
 static uint32_t wx_at    = 0;          // 上次成功取到的时间点
 static uint32_t wx_tried = 0;          // 上次尝试的时间点（失败也有冷却）
 static bool     wx_ntp_on = false;
 
 static void wx_load() {
-  wx_lat = prefs.getFloat("wlat", 31.22f);
-  wx_lon = prefs.getFloat("wlon", 121.46f);
+  wx_lat = prefs.getFloat("wlat", 24.48f);
+  wx_lon = prefs.getFloat("wlon", 118.09f);
   wx_tz  = (int8_t)prefs.getChar("wtz", 8);
-  String c = prefs.getString("wcity", "Shanghai");
-  snprintf(wx_city, sizeof(wx_city), "%s", c.length() ? c.c_str() : "Shanghai");
+  String c = prefs.getString("wcity", "Xiamen");
+  snprintf(wx_city, sizeof(wx_city), "%s", c.length() ? c.c_str() : "Xiamen");
   strncpy(wx.city, wx_city, sizeof(wx.city) - 1);
   wx.code  = -1;
   wx.age_s = 0xFFFFFFFF;
@@ -830,9 +1001,13 @@ const WxInfo *net_wx() {
   return &wx;
 }
 
-// 取一次天气。阻塞最多 4 秒，所以调用点必须已经确认"电脑安静了"。
-static bool wx_fetch() {
-  if (WiFi.status() != WL_CONNECTED) return false;
+// 取一次天气。阻塞有上限，调用点必须已经确认"电脑安静了"。
+// 以前失败路径几乎不打日志，DNS/连接卡住时屏上永远 looking for weather。
+bool net_wx_fetch_now() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[wx] skip: no wifi");
+    return false;
+  }
 
   char url[192];
   snprintf(url, sizeof(url),
@@ -840,30 +1015,57 @@ static bool wx_fetch() {
            "&current=temperature_2m,weather_code",
            wx_lat, wx_lon);
 
+  Serial.printf("[wx] GET %.4f,%.4f …\n", wx_lat, wx_lon);
+  uint32_t t0 = millis();
+
+  // setTimeout 只管读；连接/DNS 另限，否则办公室 DNS 一卡就堵死 loop 几十秒。
+  WiFiClient client;
+  client.setTimeout(3000);
   HTTPClient http;
+  http.setConnectTimeout(3000);
   http.setTimeout(4000);
-  if (!http.begin(url)) return false;
+  http.setReuse(false);
+  if (!http.begin(client, url)) {
+    client.stop();
+    Serial.printf("[wx] begin fail after %lu ms\n", (unsigned long)(millis() - t0));
+    return false;
+  }
+  // 少数 CDN 对空 UA 直接丢；跟浏览器要一下不算犯规。
+  http.addHeader("User-Agent", "AgentDeck/0.3");
+  http.addHeader("Accept", "application/json");
   int code = http.GET();
   if (code != 200) {
     http.end();
-    Serial.printf("[wx] http %d\n", code);
+    client.stop();
+    Serial.printf("[wx] http %d after %lu ms\n", code, (unsigned long)(millis() - t0));
     return false;
   }
   String body = http.getString();
   http.end();
+  client.stop();
 
   JsonDocument doc;
-  if (deserializeJson(doc, body)) return false;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    Serial.printf("[wx] json %s len=%u\n", err.c_str(), (unsigned)body.length());
+    return false;
+  }
   JsonObject cur = doc["current"];
-  if (cur.isNull()) return false;
+  if (cur.isNull()) {
+    Serial.printf("[wx] no current len=%u\n", (unsigned)body.length());
+    return false;
+  }
 
   wx.temp = cur["temperature_2m"] | 0.0f;
   wx.code = (int)(cur["weather_code"] | -1);
   wx.ok   = true;
   wx_at   = millis();
-  Serial.printf("[wx] %.1f C code %d %s\n", wx.temp, wx.code, wx_city);
+  Serial.printf("[wx] %.1f C code %d %s (%lu ms)\n",
+                wx.temp, wx.code, wx_city, (unsigned long)(millis() - t0));
   return true;
 }
+
+static bool wx_fetch() { return net_wx_fetch_now(); }
 
 static void wx_tick() {
   uint32_t now = millis();
@@ -887,8 +1089,16 @@ static void wx_tick() {
   uint32_t quiet = info.last_push ? now - info.last_push : now;
   if (quiet < WX_QUIET_MS) return;
 
+  // 配对了却从没收到过帧：桥接多半还在重试。HTTPClient::GET 会把
+  // server.handleClient() 堵死好几秒（办公室 DNS/出网失败常见 http -1），
+  // 桥接这边就全超时 → quiet 一直很大 → 每分钟再取一次天气 → 真 OFFLINE 死循环。
+  // 时钟页的天气可以等第一帧进来之后、电脑真安静了再取。
+  if (g_has_th && info.pushes == 0) return;
+
   uint32_t due = wx.ok ? WX_EVERY_MS : WX_RETRY_MS;
   if (wx_tried && now - wx_tried < due) return;
   wx_tried = now;
   wx_fetch();
+  // 阻塞刚结束，把积压的 SYN 赶紧收掉，别让桥接下一次又撞超时
+  for (int i = 0; i < 8; i++) server.handleClient();
 }

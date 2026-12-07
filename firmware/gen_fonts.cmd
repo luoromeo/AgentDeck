@@ -8,7 +8,7 @@ rem 需要两样东西：
 rem   - Node.js（tools/node_modules/lv_font_conv 已随仓库提供，不用 npm i）
 rem   - C:/Windows/Fonts 里的 Deng.ttf / msyh.ttc / simhei.ttf，有一个就行
 rem
-rem 生成的五档字号对应 fonts.h 里的 font_mix_12/14/16/18/20()，
+rem 生成的字号对应 fonts.h 里的 font_mix_12/14/16/18/20/24()，
 rem 界面用到的字号全在这里，少一档链接就会报 undefined reference。
 setlocal
 cd /d "%~dp0"
@@ -24,7 +24,7 @@ if not exist "tools\node_modules\lv_font_conv\lv_font_conv.js" (
   exit /b 1
 )
 
-for %%S in (12 14 16 18 20) do (
+for %%S in (12 14 16 18 20 24) do (
   echo [fonts] size=%%S
   %PY% tools\gen_cjk_font.py --size %%S || (
     echo [fonts] 生成 %%S px 失败

@@ -35,6 +35,10 @@ static XPowersAXP2101   pmu;
 static lv_disp_draw_buf_t draw_buf;
 static lv_color_t *buf1 = nullptr;
 static lv_color_t *buf2 = nullptr;
+#if BUDDY_DISP_ROT != 0
+// 软件旋转暂存：和 LVGL 脏区缓冲同大。CO5300 不能硬件 90°，只能在这里转置。
+static lv_color_t *rot_buf = nullptr;
+#endif
 
 static Buddy  g_model = {};
 static uint32_t g_last_frame = 0;
@@ -42,7 +46,8 @@ static uint32_t g_last_frame = 0;
 // ---------------------------------------------------------------------------
 // 串口行缓冲
 // ---------------------------------------------------------------------------
-static char   g_line[1536];
+// dt 帧带 ~1400 字 console；JSON 外壳再加一点，1536 会截断后静默丢帧。
+static char   g_line[2560];
 static size_t g_line_len = 0;
 static uint32_t g_frames = 0, g_bad = 0;
 
@@ -70,6 +75,26 @@ static void poll_serial() {
               net_ota_begin(g_model.ota_url, g_model.ota_ver);
             } else {
               Serial.println("[ota] no url yet: bridge 没广告 otv/ota，或还没收到帧");
+            }
+          } else if (strcmp(g_line, "#wx") == 0) {
+            // 调试用：不等"电脑安静 30s"，立刻拉一次 open-meteo。
+            // 时钟页 stuck 在 looking for weather 时，靠这条看是 DNS/HTTP/JSON 哪步挂了。
+            bool ok = net_wx_fetch_now();
+            Serial.printf("[wx] manual %s\n", ok ? "ok" : "fail");
+          } else if (strcmp(g_line, "#wifiscan") == 0) {
+            // 调试用：等同配网页点 Scan。走同一条 net_wifi_scan_start()，
+            // 真机没法远程点屏幕，这条是验证"扫热点"唯一可靠办法。
+            net_wifi_scan_start();
+            uint32_t t0 = millis();
+            while (net_wifi_scanning() && millis() - t0 < 10000) delay(50);
+            int n = net_wifi_ap_count();
+            Serial.printf("[wifi] done n=%d failed=%d\n", n,
+                          (int)net_wifi_scan_failed());
+            for (int i = 0; i < n && i < 12; i++) {
+              WifiAp ap;
+              if (!net_wifi_ap_get(i, &ap)) break;
+              Serial.printf("  [%d] %s  %d dBm%s\n", i, ap.ssid, (int)ap.rssi,
+                            ap.open ? " open" : "");
             }
           } else {
             Serial.printf("#? %s\n", g_line);
@@ -112,10 +137,55 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *px) 
   uint32_t h = (uint32_t)(area->y2 - area->y1 + 1);
 
   uint32_t ft0 = micros();
-#if (LV_COLOR_16_SWAP != 0)
+#if BUDDY_DISP_ROT == 0
+# if (LV_COLOR_16_SWAP != 0)
   gfx->draw16bitBeRGBBitmap(area->x1, area->y1, (uint16_t *)&px->full, w, h);
-#else
+# else
   gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)&px->full, w, h);
+# endif
+#else
+  // 逻辑坐标 → 面板坐标。方屏 W=H，逆时针 90：(x,y)→(y, W-1-x)
+  const int32_t W = LCD_WIDTH;
+  int32_t dx1, dy1, dw, dh;
+# if BUDDY_DISP_ROT == 3   // 逆时针 90°（往左）
+  dx1 = area->y1;
+  dy1 = W - 1 - area->x2;
+  dw = (int32_t)h;
+  dh = (int32_t)w;
+  for (uint32_t row = 0; row < h; row++) {
+    for (uint32_t col = 0; col < w; col++) {
+      // dest 局部：(lx,ly)=(row, w-1-col)，行宽 = dw = h
+      rot_buf[(size_t)(w - 1 - col) * (size_t)h + row] = px[row * w + col];
+    }
+  }
+# elif BUDDY_DISP_ROT == 1   // 顺时针 90°
+  dx1 = W - 1 - area->y2;
+  dy1 = area->x1;
+  dw = (int32_t)h;
+  dh = (int32_t)w;
+  for (uint32_t row = 0; row < h; row++) {
+    for (uint32_t col = 0; col < w; col++) {
+      rot_buf[(size_t)col * (size_t)h + (h - 1 - row)] = px[row * w + col];
+    }
+  }
+# elif BUDDY_DISP_ROT == 2   // 180°
+  dx1 = W - 1 - area->x2;
+  dy1 = W - 1 - area->y2;
+  dw = (int32_t)w;
+  dh = (int32_t)h;
+  for (uint32_t row = 0; row < h; row++) {
+    for (uint32_t col = 0; col < w; col++) {
+      rot_buf[(size_t)(h - 1 - row) * w + (w - 1 - col)] = px[row * w + col];
+    }
+  }
+# else
+#  error "BUDDY_DISP_ROT must be 0..3"
+# endif
+# if (LV_COLOR_16_SWAP != 0)
+  gfx->draw16bitBeRGBBitmap(dx1, dy1, (uint16_t *)&rot_buf->full, dw, dh);
+# else
+  gfx->draw16bitRGBBitmap(dx1, dy1, (uint16_t *)&rot_buf->full, dw, dh);
+# endif
 #endif
   uint32_t fd = micros() - ft0;
   fl_n = fl_n + 1;
@@ -169,8 +239,22 @@ static void touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
       uint32_t gap = now - tp_last_report_ms;
       if (gap > tp_blank_max) tp_blank_max = gap;
     }
-    tp_x = xs[0];
-    tp_y = ys[0];
+    // getPoint 已经按 MADCTL 原朝向映射到面板坐标；软件旋转后要再反变换，
+    // 否则点到的是旋转前的位置（往左 90° 时横滑会变成竖滑）。
+    int16_t px = xs[0], py = ys[0];
+#if BUDDY_DISP_ROT == 3
+    tp_x = (int16_t)(LCD_WIDTH - 1 - py);
+    tp_y = px;
+#elif BUDDY_DISP_ROT == 1
+    tp_x = py;
+    tp_y = (int16_t)(LCD_HEIGHT - 1 - px);
+#elif BUDDY_DISP_ROT == 2
+    tp_x = (int16_t)(LCD_WIDTH - 1 - px);
+    tp_y = (int16_t)(LCD_HEIGHT - 1 - py);
+#else
+    tp_x = px;
+    tp_y = py;
+#endif
     tp_last_report_ms = now;
   }
 
@@ -252,11 +336,12 @@ static void on_bright(int v) { if (gfx) gfx->setBrightness((uint8_t)v); }
 // （不能彻底停：触摸读取在 LVGL 的 indev 里，停了就永远点不亮）。
 // ---------------------------------------------------------------------------
 #define KEY_HOLD_MS     1500
-#define SCREEN_OFF_MS   (5 * 60 * 1000UL)   // 电池供电时，没人碰 5 分钟就灭
+// 不要自动灭屏：这块屏是桌面看板，插电/电池都该一直亮着。
+// 想歇着就短按 KEY 手动息屏；以前电池 5 分钟无人碰就灭，看着像"自己睡了"。
 
 static bool     g_pmu_ok = false;
 static bool     scr_on = true;
-static uint32_t act_at = 0;      // 最后一次"有人在用"的时刻
+static uint32_t act_at = 0;      // 最后一次"有人在用"的时刻（唤醒统计用）
 static bool     key_low = false;
 static uint32_t key_at = 0;
 static bool     key_fired = false;
@@ -305,10 +390,7 @@ static void key_tick() {
     }
   }
 
-  // 电池供电 + 5 分钟没人碰 → 自动灭屏。插着 USB 不灭：那时候屏是给旁边的人看的。
-  if (scr_on && g_pmu_ok && !pmu.isVbusIn() && now - act_at > SCREEN_OFF_MS) {
-    screen_set(false);
-  }
+  // 故意不做"空闲自动灭屏"。看板用途下自动睡比省那一点电更烦。
 }
 
 // 从设置页清掉 WiFi 凭证：下次上电直接进配网热点
@@ -397,7 +479,16 @@ void setup() {
     link_text("lvgl: DMA buffer alloc failed");
     while (true) delay(1000);
   }
-  Serial.printf("[lvgl] buf %ux2  free heap %u\n", (unsigned)px,
+#if BUDDY_DISP_ROT != 0
+  // 旋转缓冲不必 DMA：只是 CPU 转置后再交给 draw16bit*；内部 RAM 即可。
+  rot_buf = (lv_color_t *)heap_caps_malloc(px * sizeof(lv_color_t), MALLOC_CAP_INTERNAL);
+  if (!rot_buf) {
+    link_text("lvgl: rot buffer alloc failed");
+    while (true) delay(1000);
+  }
+#endif
+  Serial.printf("[lvgl] buf %ux2 rot=%d free heap %u\n", (unsigned)px,
+                (int)BUDDY_DISP_ROT,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
 
   lv_init();

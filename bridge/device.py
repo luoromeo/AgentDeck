@@ -13,16 +13,17 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import shutil
+import socket
 import threading
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 TOKEN_PREFIX = "ad_"
 PROBE_TIMEOUT = 3.0
@@ -45,53 +46,98 @@ class PairError(RuntimeError):
         self.status = status
 
 
-def _opener() -> urllib.request.OpenerDirector:
-    """发往设备的请求必须直连，不能走系统代理。
+# 每台设备一条 keep-alive：1Hz 推送不再每秒新开 TCP。
+# 设备 lwIP PCB 只有 16，短连接 + 服务端先关 → TIME_WAIT 两分钟就塞满。
+_http_pool: dict[tuple[str, int], http.client.HTTPConnection] = {}
+_http_lock = threading.Lock()
 
-    Windows 上只要 `HTTP_PROXY` 在（Clash / v2ray 之类很常见），urllib 会把
-    发往 192.168.x.x 的请求也塞给代理：代理碰不到局域网里的设备，回一个
-    502，于是设备永远收不到帧，屏上就一直是 "waiting for the bridge"。
-    配对是设备主动连过来，所以看起来"配对成功但推不进去"，很难查。
+
+def _http_drop(key: tuple[str, int], conn: http.client.HTTPConnection | None = None) -> None:
+    with _http_lock:
+        cur = _http_pool.pop(key, None)
+    victim = conn or cur
+    if victim is None:
+        return
+    try:
+        if victim.sock is not None:
+            victim.sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        victim.close()
+    except Exception:
+        pass
+
+
+def _http_conn(host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+    key = (host, port)
+    with _http_lock:
+        conn = _http_pool.get(key)
+        if conn is not None:
+            conn.timeout = timeout
+            return conn
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        _http_pool[key] = conn
+        return conn
+
+
+def _http_exchange(method: str, url: str, data: bytes | None = None,
+                   token: str = "", timeout: float = 6.0) -> tuple[int, dict]:
+    """直连设备；优先 keep-alive 复用，避免把设备 PCB 堆进 TIME_WAIT。
+
+    http.client 默认不走 HTTP_PROXY，局域网设备不会被 Clash 拐跑。
     """
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    u = urlparse(url)
+    host = u.hostname or ""
+    port = u.port or 80
+    path = u.path or "/"
+    if u.query:
+        path = path + "?" + u.query
+    key = (host, port)
+    headers = {
+        "Connection": "keep-alive",
+        "Accept": "application/json",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(data))
+    if token:
+        headers["X-AgentDeck-Token"] = token
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        conn = _http_conn(host, port, timeout)
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                body = json.loads(raw) if raw else {}
+            except Exception:
+                body = {}
+            # 服务端若仍回 close，下次必须换新连接
+            if (resp.headers.get("Connection") or "").lower() == "close":
+                _http_drop(key, conn)
+            return resp.status, body if isinstance(body, dict) else {}
+        except Exception as e:
+            last_err = e
+            _http_drop(key, conn)
+            if attempt == 0:
+                continue
+    raise PairError(
+        "unreachable",
+        f"连不上设备（{type(last_err).__name__ if last_err else 'Error'}）",
+        503,
+    )
 
 
 def _post(url: str, payload: dict, token: str = "", timeout: float = 6.0) -> tuple[int, dict]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    if token:
-        req.add_header("X-AgentDeck-Token", token)
-    try:
-        with _opener().open(req, timeout=timeout) as r:
-            raw = r.read()
-            return r.status, (json.loads(raw) if raw else {})
-    except urllib.error.HTTPError as e:
-        try:
-            body = json.loads(e.read() or b"{}")
-        except Exception:
-            body = {}
-        return e.code, body
-    except Exception as e:
-        raise PairError("unreachable", f"连不上设备（{e.__class__.__name__}）", 503)
+    return _http_exchange("POST", url, data=data, token=token, timeout=timeout)
 
 
 def _get(url: str, timeout: float = 3.0, token: str = "") -> tuple[int, dict]:
-    req = urllib.request.Request(url, method="GET")
-    if token:
-        req.add_header("X-AgentDeck-Token", token)
-    try:
-        with _opener().open(req, timeout=timeout) as r:
-            raw = r.read()
-            return r.status, (json.loads(raw) if raw else {})
-    except urllib.error.HTTPError as e:
-        try:
-            body = json.loads(e.read() or b"{}")
-        except Exception:
-            body = {}
-        return e.code, body
-    except Exception as e:
-        raise PairError("unreachable", f"连不上设备（{e.__class__.__name__}）", 503)
+    return _http_exchange("GET", url, data=None, token=token, timeout=timeout)
 
 
 @dataclass

@@ -53,7 +53,9 @@
        再建对象就会 lv_mem_alloc 返回 NULL，随后 lv_obj_mark_layout_as_dirty(obj)
        直接写 obj->layout_inv（偏移 0x22）→ Load access fault 重启循环。
        96K 留下约一半余量，实测用量见 ui_init() 末尾的 [lvgl] mem 打印。 */
-    #define LV_MEM_SIZE (96U * 1024U)          /*[bytes]*/
+    /* Stats 页 + 详情 console 行之后 96K 只剩几百字节，create 返回 NULL → 黑屏。
+       C6 还有余量；128K 开机自检应留 >20K。见 design.md § 黑屏 / LV_MEM。 */
+    #define LV_MEM_SIZE (128U * 1024U)         /*[bytes]*/
 
     /*Set an address for the memory pool instead of allocating it as a normal array. Can be in external SRAM too.*/
     #define LV_MEM_ADR 0     /*0: unused*/
