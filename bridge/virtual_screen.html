@@ -658,20 +658,19 @@ function skFmtPct(pct) {
   return s;
 }
 function drawStocks() {
-  // 对齐固件：名左；价/% 同 24、右对齐成列（% 贴右，价在 % 左）
+  // 对齐固件：名左；价/% 同 24、按字宽紧贴成组贴右
   const sk = (st && st.sk) || {};
   const ix = sk.ix || [];
   const watch = sk.w || [];
   const colW = QW / 2;
-  const IX_H = 82, LIST_Y = 90, ROW_H = 58;
-  const PCT_W = 118, PRICE_W = 128, NUM_GAP = 12;
+  const IX_H = 82, LIST_Y = 90, ROW_H = 58, NUM_GAP = 8;
   for (let i = 0; i < 2; i++) {
     const r = ix[i] || {};
     const x = QX + i * colW;
     stxt(r.n || r.c || '—', x, 30, 16, '#6B7280');
     const col = skPctCol(r.pct);
     const price = skFmtPrice(r.p);
-    // 指数：价+% 左起紧贴（跟固件 paint 里按字宽定位一致）
+    // 指数：价+% 左起紧贴
     stxt(price, x, 64, 24, col, 'left', 600);
     font(24, 600);
     stxt(skFmtPct(r.pct), x + g.measureText(price).width + 8, 64, 24, col, 'left');
@@ -684,14 +683,18 @@ function drawStocks() {
     stxt('waiting for quotes…', QX + QW / 2, 240, 18, '#9CA3AF', 'center');
   } else {
     const maxRows = Math.floor((430 - LIST_Y) / ROW_H);
-    const pctX = QX + QW - PCT_W;
-    const priceX = pctX - NUM_GAP - PRICE_W;
     watch.slice(0, maxRows).forEach((r, i) => {
       const y = LIST_Y + i * ROW_H;
       stxt(r.n || r.c || '—', QX, y + 36, 24, '#F5F5F5');
       const col = skPctCol(r.pct);
-      stxt(skFmtPrice(r.p), priceX + PRICE_W, y + 36, 24, col, 'right', 600);
-      stxt(skFmtPct(r.pct), pctX + PCT_W, y + 36, 24, col, 'right');
+      const price = skFmtPrice(r.p);
+      const pct = skFmtPct(r.pct);
+      font(24, 600);
+      const pw = g.measureText(price).width;
+      const cw = g.measureText(pct).width;
+      // 整组贴右：% 贴右缘，价紧挨其左
+      stxt(pct, QR, y + 36, 24, col, 'right');
+      stxt(price, QR - cw - NUM_GAP, y + 36, 24, col, 'right', 600);
     });
   }
   dots(7, 1);

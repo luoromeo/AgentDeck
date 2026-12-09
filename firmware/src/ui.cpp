@@ -1138,19 +1138,16 @@ static lv_obj_t *build_water(lv_obj_t *parent) {
 // 页 · STOCKS（原番茄钟列）
 // ---------------------------------------------------------------------------
 // 行情只画不拉：电脑推 st.sk。
-// 左右布局：名左；价/% 同 24、各自右对齐成列（% 贴右缘，价在 % 左）。
+// 左右布局：名左；价/% 同 24、按字宽紧贴成一组贴右（固定列宽会把 % 甩远）。
 #define SK_IX_H     82
 #define SK_ROW_H    58
 #define SK_LIST_Y   90
 #define SK_LIST_H   (430 - SK_LIST_Y)   // 底到 dots 上方
 #define SK_UP       0xEF4444
 #define SK_DN       0x22C55E
-#define SK_PCT_W    118                 // "+12.34%" @24 够宽
-#define SK_PRICE_W  128                 // "10691.11" @24 够宽
-#define SK_NUM_GAP  12                  // 价列与 % 列间距
-#define SK_PCT_X    (HEAD_W - SK_PCT_W)
-#define SK_PRICE_X  (SK_PCT_X - SK_NUM_GAP - SK_PRICE_W)
-#define SK_NAME_W   (SK_PRICE_X - 8)
+#define SK_NUM_GAP  8                   // 价与 % 间距
+#define SK_NUM_RES  250                 // 给「价+%」预留；名别压上去
+#define SK_NAME_W   (HEAD_W - SK_NUM_RES)
 
 static lv_obj_t *sk_ix_name[2], *sk_ix_price[2], *sk_ix_pct[2];
 static lv_obj_t *sk_stale_lb, *sk_empty, *sk_list;
@@ -1228,6 +1225,15 @@ static void stocks_paint(const Buddy *m) {
     uint32_t col = sk_pct_col(r->pct);
     lv_obj_set_style_text_color(sk_r_price[i], lv_color_hex(col), 0);
     lv_obj_set_style_text_color(sk_r_pct[i], lv_color_hex(col), 0);
+    // 整组贴右：先量 % 宽贴右缘，再把价贴到 % 左侧 8px
+    lv_point_t psz, csz;
+    lv_txt_get_size(&psz, pb, &lv_font_montserrat_24, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_txt_get_size(&csz, cb, font_mix_24(), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int pct_x = HEAD_W - csz.x;
+    int price_x = pct_x - SK_NUM_GAP - psz.x;
+    if (price_x < SK_NAME_W + 4) price_x = SK_NAME_W + 4;
+    lv_obj_set_x(sk_r_pct[i], pct_x);
+    lv_obj_set_x(sk_r_price[i], price_x);
   }
   if (n == 0) show(sk_empty, true);
 }
@@ -1286,7 +1292,7 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     lv_obj_set_style_pad_all(sk_row[i], 0, 0);
     lv_obj_clear_flag(sk_row[i], LV_OBJ_FLAG_SCROLLABLE);
 
-    // 单行左右：名左 | 价右对齐列 | % 右对齐贴右缘；同 24
+    // 单行左右：名左 |「价 %」紧贴成组贴右；x 在 paint 里按字宽算
     sk_r_name[i] = mk_label(sk_row[i], font_mix_24(), C_TEXT, "", 0, 14);
     lv_obj_set_width(sk_r_name[i], SK_NAME_W);
     lv_label_set_long_mode(sk_r_name[i], LV_LABEL_LONG_DOT);
@@ -1295,14 +1301,13 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     show(sk_r_code[i], false);
 
     sk_r_price[i] = mk_label(sk_row[i], &lv_font_montserrat_24, C_TEXT, "",
-                             SK_PRICE_X, 14);
-    lv_obj_set_width(sk_r_price[i], SK_PRICE_W);
-    lv_obj_set_style_text_align(sk_r_price[i], LV_TEXT_ALIGN_RIGHT, 0);
+                             SK_NAME_W + 4, 14);
+    lv_obj_set_width(sk_r_price[i], 140);
     lv_label_set_long_mode(sk_r_price[i], LV_LABEL_LONG_CLIP);
 
-    sk_r_pct[i] = mk_label(sk_row[i], font_mix_24(), C_DIM, "", SK_PCT_X, 14);
-    lv_obj_set_width(sk_r_pct[i], SK_PCT_W);
-    lv_obj_set_style_text_align(sk_r_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
+    sk_r_pct[i] = mk_label(sk_row[i], font_mix_24(), C_DIM, "",
+                           HEAD_W - 110, 14);
+    lv_obj_set_width(sk_r_pct[i], 120);
 
     show(sk_row[i], false);
   }
