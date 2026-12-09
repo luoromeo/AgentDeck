@@ -44,6 +44,18 @@ class TestStockQuotes(unittest.TestCase):
         self.assertEqual(cfg["indices"], ["sh000001", "sz399001"])
         self.assertEqual(cfg["watch"], [])
 
+    def test_parse_qt(self):
+        # gbk 字节串：名=贵州茅台，现价 1518.80，昨收 1502.00
+        raw = (
+            'v_sh600519="1~贵州茅台~600519~1518.80~1502.00~1510.00~0~0~0~'
+            '0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~16.80~1.12~"'
+        ).encode("gbk")
+        got = sq.parse_qt_body(raw)
+        self.assertIn("sh600519", got)
+        self.assertEqual(got["sh600519"]["n"], "贵州茅台")
+        self.assertAlmostEqual(got["sh600519"]["p"], 1518.80)
+        self.assertAlmostEqual(got["sh600519"]["pct"], 1.12, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
