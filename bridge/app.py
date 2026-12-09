@@ -14,7 +14,7 @@ AgentDeck 桌面应用
 否则 150% 缩放的屏上会被系统位图拉伸，字发虚、窗口尺寸对不上。
 
 窗口职责（B2 壳）：
-  左：虚拟屏预览入口（Edge --app 托管 virtual_screen.html，等比缩放示意）
+  左：虚拟屏预览（Edge --app 嵌进左区；裁掉自绘标题栏，可滑动）
   右：连接 / 自选 / 页面 三 Tab —— 管理在应用，设备只展示
 
 用法：
@@ -36,11 +36,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Optional
 
 import pages
 import stock_quotes
+import water
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -157,23 +159,190 @@ def lan_ip() -> str:
         s.close()
 
 
-def open_edge_app(url: str, size: str = "520,560") -> Optional[subprocess.Popen]:
-    """Edge 的 --app 模式：没有地址栏，看起来就是一个独立应用窗口。
-
-    返回 Popen 以便主窗知道预览还在不在；失败返回 None。
-    """
+def _edge_exe() -> Optional[str]:
     for exe in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
                 r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
         if os.path.exists(exe):
-            try:
-                return subprocess.Popen(
-                    [exe, f"--app={url}", f"--window-size={size}"],
-                    close_fds=True,
-                )
-            except OSError:
-                continue
+            return exe
     return None
 
+
+def open_edge_app(url: str, size: str = "520,560",
+                  user_data_dir: Optional[str] = None) -> Optional[subprocess.Popen]:
+    """Edge --app。预览用独立 user-data-dir，避免跟日常浏览器抢配置档。"""
+    exe = _edge_exe()
+    if not exe:
+        return None
+    args = [exe, f"--app={url}", f"--window-size={size}", "--disable-features=TranslateUI"]
+    if user_data_dir:
+        args.append(f"--user-data-dir={user_data_dir}")
+    try:
+        return subprocess.Popen(args, close_fds=True)
+    except OSError:
+        return None
+
+
+# 左区预览：真 Edge 才能滑动；用 SetParent + SetWindowRgn 裁掉 --app 自绘标题栏。
+_user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+_gdi32 = ctypes.windll.gdi32 if sys.platform == "win32" else None
+if _user32 is not None:
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, ctypes.c_void_p]
+    _user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+    _user32.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _user32.SetParent.restype = ctypes.c_void_p
+    _user32.MoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_bool]
+    _user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    _user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    _user32.IsWindow.argtypes = [ctypes.c_void_p]
+    _user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
+    _user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+    try:
+        _user32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+        _user32.GetDpiForWindow.restype = ctypes.c_uint
+    except Exception:
+        pass
+    if _gdi32 is not None:
+        _gdi32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        _gdi32.CreateRectRgn.restype = ctypes.c_void_p
+
+
+def _close_stray_vs_windows() -> None:
+    """清掉残留 Edge --app（标题正好 AgentDeck；主窗带端口号不误伤）。"""
+    if _user32 is None:
+        return
+    victims: list[int] = []
+
+    def _enum(hwnd, _lparam):
+        title = ctypes.create_unicode_buffer(256)
+        _user32.GetWindowTextW(hwnd, title, 256)
+        if (title.value or "") == "AgentDeck":
+            victims.append(int(hwnd))
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(_enum), 0)
+    for hwnd in victims:
+        try:
+            _user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        except Exception:
+            pass
+    if victims:
+        time.sleep(0.35)
+
+
+def _find_toplevel_hwnd(pid: int, timeout_s: float = 10.0,
+                        prefer_title: str = "AgentDeck") -> Optional[int]:
+    if _user32 is None or pid <= 0:
+        return None
+    deadline = time.time() + timeout_s
+
+    def _scan() -> int:
+        best = 0
+        best_area = 0
+        preferred = 0
+        preferred_area = 0
+
+        def _enum(hwnd, _lparam):
+            nonlocal best, best_area, preferred, preferred_area
+            if not _user32.IsWindowVisible(hwnd):
+                return True
+            out = ctypes.c_ulong()
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(out))
+            if int(out.value) != pid:
+                return True
+            rect = wintypes.RECT()
+            if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+            if area < 160 * 160:
+                return True
+            title = ctypes.create_unicode_buffer(256)
+            _user32.GetWindowTextW(hwnd, title, 256)
+            if prefer_title and prefer_title in (title.value or ""):
+                if area > preferred_area:
+                    preferred_area = area
+                    preferred = int(hwnd)
+            if area > best_area:
+                best_area = area
+                best = int(hwnd)
+            return True
+
+        _user32.EnumWindows(_WNDENUMPROC(_enum), 0)
+        return preferred or best
+
+    while time.time() < deadline:
+        hwnd = _scan()
+        if hwnd:
+            return hwnd
+        time.sleep(0.15)
+    return None
+
+
+def _edge_title_px(hwnd: int) -> int:
+    """--app 自绘标题大约 32 CSS px；按窗 DPI 换成物理像素。"""
+    dpi = 96
+    try:
+        if _user32 is not None:
+            dpi = int(_user32.GetDpiForWindow(hwnd)) or 96
+    except Exception:
+        pass
+    return max(28, int(round(32 * dpi / 96.0)))
+
+
+def _embed_vs_hwnd(hwnd: int, parent: int, x: int, y: int, side: int) -> int:
+    """嵌进 parent，裁掉顶部自绘标题；返回 title_h 供后续 MoveWindow。"""
+    if _user32 is None or _gdi32 is None or not hwnd or not parent:
+        return 0
+    GWL_STYLE = -16
+    GWL_EXSTYLE = -20
+    WS_CHILD = 0x40000000
+    WS_VISIBLE = 0x10000000
+    WS_POPUP = 0x80000000
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    WS_BORDER = 0x00800000
+    WS_SYSMENU = 0x00080000
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_APPWINDOW = 0x00040000
+    SWP_FRAMECHANGED = 0x0020
+    SWP_NOZORDER = 0x0004
+    SWP_SHOWWINDOW = 0x0040
+
+    title_h = _edge_title_px(hwnd)
+    _user32.SetParent(hwnd, parent)
+    style = _user32.GetWindowLongW(hwnd, GWL_STYLE)
+    style = (style & ~WS_POPUP & ~WS_CAPTION & ~WS_THICKFRAME & ~WS_BORDER & ~WS_SYSMENU)
+    style |= WS_CHILD | WS_VISIBLE
+    _user32.SetWindowLongW(hwnd, GWL_STYLE, style)
+    ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+    _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+    # 窗体比可见区高出 title_h，再 Rgn 掉顶栏——内容与左区正方形对齐且可点可滑
+    _user32.SetWindowPos(
+        hwnd, 0, x, y - title_h, side, side + title_h,
+        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW)
+    rgn = _gdi32.CreateRectRgn(0, title_h, side, side + title_h)
+    if rgn:
+        _user32.SetWindowRgn(hwnd, rgn, True)
+    _user32.ShowWindow(hwnd, 5)  # SW_SHOW
+    return title_h
+
+
+def _move_vs_hwnd(hwnd: int, x: int, y: int, side: int, title_h: int) -> None:
+    if _user32 is None or _gdi32 is None or not hwnd:
+        return
+    _user32.MoveWindow(hwnd, x, y - title_h, side, side + title_h, True)
+    rgn = _gdi32.CreateRectRgn(0, title_h, side, side + title_h)
+    if rgn:
+        _user32.SetWindowRgn(hwnd, rgn, True)
 
 # ---------------------------------------------------------------------------
 # 配色 / 字体
@@ -219,7 +388,11 @@ class AgentDeckApp:
         self.local_url = f"http://127.0.0.1:{PORT}/"
         self._rot_busy = False
         self._hid_hint = False      # 首次最小化时提示一次"退出在托盘右键"
+        self._vs_busy = False
         self._vs_proc: Optional[subprocess.Popen] = None
+        self._vs_hwnd: int = 0
+        self._vs_title_h: int = 0
+        self._dev_sig: Optional[tuple] = None  # 设备列表签名；不变就不重绘，避免每秒闪
         self._stock_search_after = None
         self._stock_hits: list[dict[str, str]] = []
         self._stock_watch: list[str] = []
@@ -269,14 +442,23 @@ class AgentDeckApp:
         # 尺寸和位置一次给全：只给 "+x+y" 时 Tk 有时会沿用尚未生效的 1x1 requested size
         r.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2 - self.px(20))}")
 
-    def _fit_lan(self) -> None:
-        """地址太长会被卡片裁掉，按容器宽度自动降字号，保证 :端口 永远看得见。"""
+    def _fit_lan(self, _event=None) -> None:
+        """按卡片实际宽度缩字号；以前用 max(..., 560) 会在窄右栏误判太宽，端口被裁掉。"""
         import tkinter.font as tkfont
-        text = self.lb_lan.cget("text")
-        maxw = max(self.lb_lan.winfo_width(), self.px(560)) - self.px(8)
-        size = 22
+        text = self.lb_lan.cget("text") or ""
+        try:
+            # 用卡片宽，别用 label 自己的（未布局完时常是 1）
+            maxw = int(self.lan_box.winfo_width()) - self.px(28)
+        except Exception:
+            maxw = 0
+        if maxw < self.px(80):
+            try:
+                maxw = int(self.lb_lan.winfo_width()) - self.px(8)
+            except Exception:
+                maxw = self.px(200)
+        size = 14
         f = tkfont.Font(family=self.mono, size=size, weight="bold")
-        while size > 12 and f.measure(text) > maxw:
+        while size > 9 and f.measure(text) > maxw:
             size -= 1
             f.configure(size=size)
         self.lb_lan.config(font=(self.mono, size, "bold"))
@@ -291,40 +473,31 @@ class AgentDeckApp:
         wrap = tk.Frame(root, bg=BG)
         wrap.pack(fill="both", expand=True, padx=p(16), pady=p(12))
 
-        # ---- 顶端
-        top = tk.Frame(wrap, bg=BG)
-        top.pack(fill="x")
-        self.dot = tk.Canvas(top, width=p(12), height=p(12), bg=BG, highlightthickness=0, bd=0)
-        self.dot.pack(side="left", pady=(p(6), 0))
-        self.dot_id = self.dot.create_oval(p(2), p(2), p(11), p(11), fill=DIM, outline="")
-        tk.Label(top, text=APP_NAME, bg=BG, fg=TEXT, font=(F_UI, 17, "bold")).pack(
-            side="left", padx=(p(9), 0))
-        tk.Label(top, text=f"v{VERSION}", bg=BG, fg=DIM, font=(F_UI, 10)).pack(
-            side="right", pady=(p(6), 0))
-
+        # 顶栏品牌 /「虚拟屏」标签都去掉：窗口标题栏已有名字，左区标签占高还抢视线
         body = tk.Frame(wrap, bg=BG)
-        body.pack(fill="both", expand=True, pady=(p(10), 0))
+        body.pack(fill="both", expand=True)
 
-        # ---- 左：虚拟屏（逻辑 480²，显示随区等比）
-        left = tk.Frame(body, bg=BG, width=p(480))
-        left.pack(side="left", fill="both", expand=False)
+        # ---- 左：虚拟屏。宽度跟正方形对齐，避免屏右侧空一截顶着管理区
+        left = tk.Frame(body, bg=BG, width=p(360))
+        left.pack(side="left", fill="y", expand=False)
         left.pack_propagate(False)
-        tk.Label(left, text="虚拟屏", bg=BG, fg=DIM, font=(F_UI, 9),
-                 anchor="w").pack(fill="x")
+        self.vs_left = left
         self.vs_host = tk.Frame(left, bg=BG)
-        self.vs_host.pack(fill="both", expand=True, pady=(p(4), 0))
+        self.vs_host.pack(fill="both", expand=True)
         self.vs_host.bind("<Configure>", self._on_vs_host_resize)
+        # 占位：Edge 嵌好后藏起；失败可点重试
         self.vs_canvas = tk.Canvas(self.vs_host, bg=CARD, highlightthickness=1,
                                    highlightbackground=LINE, cursor="hand2")
-        self.vs_canvas.bind("<Button-1>", lambda e: self.open_virtual_screen())
+        self.vs_canvas.bind("<Button-1>", lambda e: self.reload_virtual_screen())
         self.vs_hint = self.vs_canvas.create_text(
-            0, 0, text="点击打开预览", fill=MUTED, font=(F_UI, 12), justify="center")
+            0, 0, text="预览加载中…", fill=MUTED, font=(F_UI, 12), justify="center")
         self._vs_side = 0
         self.root.after(50, self._layout_vs_square)
+        self.root.after(600, self.reload_virtual_screen)
 
         # ---- 右：三 Tab
         right = tk.Frame(body, bg=BG)
-        right.pack(side="left", fill="both", expand=True, padx=(p(16), 0))
+        right.pack(side="left", fill="both", expand=True, padx=(p(8), 0))
 
         tabbar = tk.Frame(right, bg=BG)
         tabbar.pack(fill="x")
@@ -359,8 +532,10 @@ class AgentDeckApp:
                  anchor="w").pack(fill="x")
         box = tk.Frame(parent, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         box.pack(fill="x", pady=(p(4), 0))
+        self.lan_box = box
+        box.bind("<Configure>", self._fit_lan)
         self.lb_lan = tk.Label(box, text="connecting…", bg=CARD, fg=TEXT,
-                               font=(mono, 16, "bold"), anchor="w", cursor="hand2")
+                               font=(mono, 14, "bold"), anchor="w", cursor="hand2")
         self.lb_lan.pack(fill="x", padx=p(14), pady=(p(10), 0))
         self.lb_lan.bind("<Button-1>", lambda e: self.copy_url(self.lan_url))
         row = tk.Frame(box, bg=CARD)
@@ -390,7 +565,7 @@ class AgentDeckApp:
         brow.pack(fill="x", pady=(p(10), 0))
         self._button(brow, "换配对码", self.do_rotate, primary=True).pack(side="left")
         self._button(brow, "浏览器打开", self.do_open_browser).pack(side="left", padx=p(8))
-        self._button(brow, "打开虚拟屏", self.open_virtual_screen).pack(side="left")
+        self._button(brow, "重载预览", self.reload_virtual_screen).pack(side="left")
 
         dnote = tk.Frame(parent, bg=BG)
         dnote.pack(fill="x", pady=(p(12), p(4)))
@@ -415,49 +590,58 @@ class AgentDeckApp:
         body = tk.Frame(parent, bg=BG)
         body.pack(fill="both", expand=True, pady=(p(6), 0))
 
-        left = tk.Frame(body, bg=BG)
-        left.pack(side="left", fill="both", expand=True)
-        tk.Label(left, text="自选（屏上顺序）", bg=BG, fg=DIM, font=(F_UI, 9),
-                 anchor="w").pack(fill="x")
-        list_row = tk.Frame(left, bg=BG)
-        list_row.pack(fill="both", expand=True, pady=(p(4), 0))
-        self.stock_list = tk.Listbox(
-            list_row, bg=CARD2, fg=TEXT, selectbackground=BLUE,
-            selectforeground="#ffffff", highlightthickness=0, relief="flat",
-            font=(mono, 11), activestyle="none", exportselection=False)
-        self.stock_list.pack(side="left", fill="both", expand=True)
-        sb = tk.Scrollbar(list_row, command=self.stock_list.yview)
-        sb.pack(side="left", fill="y")
-        self.stock_list.config(yscrollcommand=sb.set)
-        sort_col = tk.Frame(list_row, bg=BG)
-        sort_col.pack(side="left", fill="y", padx=(p(8), 0))
-        self._button(sort_col, "上移", self.do_stock_move_up).pack(fill="x", pady=(0, p(6)))
-        self._button(sort_col, "下移", self.do_stock_move_down).pack(fill="x", pady=(0, p(6)))
-        self._button(sort_col, "删除", self.do_stock_remove).pack(fill="x")
+        head = tk.Frame(body, bg=BG)
+        head.pack(fill="x")
+        tk.Label(head, text="自选（屏上顺序）", bg=BG, fg=DIM, font=(F_UI, 9),
+                 anchor="w").pack(side="left")
+        # 默认只露按钮；点开再出输入+下拉，避免右侧常驻空大框
+        self.btn_stock_add = self._button(
+            head, "＋ 添加", self._stock_search_open, primary=True)
+        self.btn_stock_add.pack(side="right")
 
-        right = tk.Frame(body, bg=BG)
-        right.pack(side="left", fill="both", expand=True, padx=(p(12), 0))
-        tk.Label(right, text="搜索添加", bg=BG, fg=DIM, font=(F_UI, 9),
-                 anchor="w").pack(fill="x")
-        srow = tk.Frame(right, bg=BG)
-        srow.pack(fill="x", pady=(p(4), p(6)))
+        self.stock_search_panel = tk.Frame(
+            body, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        self._stock_search_open_flag = False
+        srow = tk.Frame(self.stock_search_panel, bg=CARD)
+        srow.pack(fill="x", padx=p(8), pady=(p(8), p(4)))
         self.ent_stock = tk.Entry(
             srow, bg=CARD2, fg=TEXT, insertbackground=TEXT,
             relief="flat", font=(mono, 11))
         self.ent_stock.pack(side="left", ipady=p(5), fill="x", expand=True, padx=(0, p(8)))
         self.ent_stock.bind("<KeyRelease>", self._on_stock_query)
         self.ent_stock.bind("<Return>", lambda e: self.do_stock_add())
-        self._button(srow, "添加", self.do_stock_add, primary=True).pack(side="left")
+        self.ent_stock.bind("<Escape>", lambda e: self._stock_search_close())
+        self._button(srow, "取消", self._stock_search_close).pack(side="left")
+        # 固定高度当「下拉」；没结果时也别占半屏
         self.stock_hits = tk.Listbox(
-            right, bg=CARD2, fg=TEXT, selectbackground=BLUE,
+            self.stock_search_panel, bg=CARD2, fg=TEXT, selectbackground=BLUE,
             selectforeground="#ffffff", highlightthickness=0, relief="flat",
-            font=(mono, 10), activestyle="none", exportselection=False)
-        self.stock_hits.pack(fill="both", expand=True)
+            font=(mono, 10), activestyle="none", exportselection=False, height=7)
+        self.stock_hits.pack(fill="x", padx=p(8), pady=(0, p(8)))
         self.stock_hits.bind("<Double-Button-1>", lambda e: self.do_stock_add_hit())
         self.stock_hits.bind("<Return>", lambda e: self.do_stock_add_hit())
 
+        list_row = tk.Frame(body, bg=BG)
+        list_row.pack(fill="both", expand=True, pady=(p(6), 0))
+        self.stock_list_row = list_row
+        # 外框 + 内边距：Listbox 本身贴边，靠这层把字和边框拉开
+        list_wrap = tk.Frame(
+            list_row, bg=CARD2, highlightbackground=LINE, highlightthickness=1)
+        list_wrap.pack(side="left", fill="both", expand=True)
+        self.stock_list = tk.Listbox(
+            list_wrap, bg=CARD2, fg=TEXT, selectbackground=BLUE,
+            selectforeground="#ffffff", highlightthickness=0, relief="flat", bd=0,
+            font=(mono, 11), activestyle="none", exportselection=False)
+        self.stock_list.pack(fill="both", expand=True, padx=p(10), pady=p(8))
+        # 不挂滚动条：自选通常几行，常驻灰槽只占地方；条目多了仍可用滚轮
+        sort_col = tk.Frame(list_row, bg=BG)
+        sort_col.pack(side="left", fill="y", padx=(p(6), 0))
+        self._button(sort_col, "上移", self.do_stock_move_up).pack(fill="x", pady=(0, p(6)))
+        self._button(sort_col, "下移", self.do_stock_move_down).pack(fill="x", pady=(0, p(6)))
+        self._button(sort_col, "删除", self.do_stock_remove).pack(fill="x")
+
         self.lb_stock_msg = tk.Label(
-            parent, text="输入代码或名称搜索；上移/下移改屏上顺序",
+            parent, text="点「添加」搜代码/名称；上移/下移改屏上顺序",
             bg=BG, fg=DIM, font=(F_UI, 9), anchor="w")
         self.lb_stock_msg.pack(fill="x", pady=(p(8), 0))
         # 主窗摘要已去掉；保留属性以免旧刷新路径 AttributeError
@@ -471,6 +655,28 @@ class AgentDeckApp:
             text="勾选显示、上移/下移排序、点「首页」；SETTINGS 钉在末尾不可关",
             bg=BG, fg=MUTED, font=(F_UI, 9), anchor="w", wraplength=p(480),
             justify="left").pack(fill="x")
+
+        # 喝水间隔：设备 SETTINGS 已撤，只在桥接改，下一帧 st.we 推过去
+        wcard = tk.Frame(parent, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        wcard.pack(fill="x", pady=(p(10), 0))
+        wtop = tk.Frame(wcard, bg=CARD)
+        wtop.pack(fill="x", padx=p(12), pady=(p(10), p(4)))
+        tk.Label(wtop, text="喝水提醒间隔", bg=CARD, fg=TEXT,
+                 font=(F_UI, 11, "bold"), anchor="w").pack(side="left")
+        self.lb_water_msg = tk.Label(wtop, text="", bg=CARD, fg=DIM, font=(F_UI, 9))
+        self.lb_water_msg.pack(side="right")
+        wrow = tk.Frame(wcard, bg=CARD)
+        wrow.pack(fill="x", padx=p(12), pady=(0, p(10)))
+        self._water_every = tk.IntVar(value=water.DEFAULT_EVERY)
+        self._water_btns: dict[int, Any] = {}
+        for mins, label in ((30, "30 分"), (45, "45 分"), (60, "60 分"), (0, "关闭")):
+            b = tk.Button(
+                wrow, text=label, relief="flat", bd=0, cursor="hand2",
+                font=(F_UI, 10, "bold"), padx=p(12), pady=p(6),
+                command=lambda m=mins: self._set_water_every(m))
+            b.pack(side="left", padx=(0, p(6)))
+            self._water_btns[mins] = b
+        self._refresh_water_btns()
 
         self.pages_list = tk.Frame(parent, bg=BG)
         self.pages_list.pack(fill="both", expand=True, pady=(p(8), 0))
@@ -492,6 +698,7 @@ class AgentDeckApp:
         self.lb_pages_msg = tk.Label(brow, text="", bg=BG, fg=DIM, font=(F_UI, 9))
         self.lb_pages_msg.pack(side="left", padx=p(10))
         self._load_pages_editor()
+        self._load_water_editor()
 
     def _select_tab(self, key: str) -> None:
         self._tab = key
@@ -508,37 +715,161 @@ class AgentDeckApp:
                      activebackground=BLUE_HI if on else "#242430")
 
     def _on_vs_host_resize(self, _event=None) -> None:
+        self._sync_vs_left_width()
         self._layout_vs_square()
 
-    def _layout_vs_square(self) -> None:
+    def _sync_vs_left_width(self) -> None:
+        """左列宽度贴正方形边长，去掉屏与管理区之间的空白。"""
+        try:
+            h = max(self.vs_host.winfo_height(), 1)
+        except Exception:
+            return
+        if h < self.px(120):
+            return
+        want = h + self.px(4)
+        try:
+            if abs(int(self.vs_left.winfo_width()) - want) <= 2:
+                return
+            self.vs_left.configure(width=want)
+        except Exception:
+            pass
+
+    def _vs_square_geom(self) -> tuple[int, int, int]:
+        """相对 vs_host 的居中正方形 (x, y, side)。"""
         host = self.vs_host
         try:
             w = max(host.winfo_width(), 1)
             h = max(host.winfo_height(), 1)
         except Exception:
-            return
-        side = max(self.px(160), min(w, h) - self.px(8))
-        if abs(side - self._vs_side) < 2:
-            return
+            return 0, 0, self.px(160)
+        side = max(self.px(160), min(w, h) - self.px(4))
+        x = max(0, (w - side) // 2)
+        y = max(0, (h - side) // 2)
+        return x, y, side
+
+    def _layout_vs_square(self) -> None:
+        x, y, side = self._vs_square_geom()
         self._vs_side = side
-        self.vs_canvas.place(relx=0.5, rely=0.5, anchor="center", width=side, height=side)
-        self.vs_canvas.coords(self.vs_hint, side / 2, side / 2)
-        alive = self._vs_proc is not None and self._vs_proc.poll() is None
-        self.vs_canvas.itemconfig(
-            self.vs_hint,
-            text="预览已打开\n点击重新打开" if alive else "点击打开\n480×480 预览")
+        embedded = bool(self._vs_hwnd) and self._vs_alive()
+        if embedded:
+            try:
+                self.vs_canvas.place_forget()
+            except Exception:
+                pass
+            _move_vs_hwnd(self._vs_hwnd, x, y, side, self._vs_title_h or _edge_title_px(self._vs_hwnd))
+        else:
+            self.vs_canvas.place(relx=0.5, rely=0.5, anchor="center",
+                                 width=side, height=side)
+            self.vs_canvas.coords(self.vs_hint, side / 2, side / 2)
+
+    def _vs_alive(self) -> bool:
+        try:
+            if self._vs_hwnd and _user32 is not None and not _user32.IsWindow(self._vs_hwnd):
+                return False
+            return self._vs_proc is not None and self._vs_proc.poll() is None
+        except Exception:
+            return False
+
+    def _vs_stop(self) -> None:
+        hwnd, self._vs_hwnd = self._vs_hwnd, 0
+        proc, self._vs_proc = self._vs_proc, None
+        self._vs_title_h = 0
+        if hwnd and _user32 is not None:
+            try:
+                _user32.ShowWindow(hwnd, 0)
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def reload_virtual_screen(self) -> None:
+        """左区嵌可交互虚拟屏（滑动切页）；裁掉 Edge --app 标题栏。"""
+        if self._vs_busy or self.quitting:
+            return
+        self._vs_busy = True
+        self.vs_canvas.itemconfig(self.vs_hint, text="预览加载中…", fill=MUTED)
+        self._layout_vs_square()
+
+        def work() -> None:
+            err = ""
+            try:
+                self._vs_stop()
+                _close_stray_vs_windows()
+                for _ in range(40):
+                    if self.quitting:
+                        return
+                    if bridge_alive(0.2):
+                        break
+                    time.sleep(0.1)
+                else:
+                    err = "桥接未就绪\n点击重试"
+                    return
+                url = f"{self.local_url}?shot=1"
+                udir = str(Path(os.environ.get("TEMP", ".")) / "AgentDeck-vs-edge")
+                try:
+                    Path(udir).mkdir(parents=True, exist_ok=True)
+                except Exception:
+                    pass
+                side = max(480, int(self._vs_side or 480))
+                proc = open_edge_app(url, size=f"{side},{side}", user_data_dir=udir)
+                if proc is None:
+                    err = "未找到 Edge\n点击用浏览器打开"
+                    return
+                self._vs_proc = proc
+                hwnd = _find_toplevel_hwnd(proc.pid, timeout_s=10.0)
+                if not hwnd:
+                    err = "预览窗口未出现\n点击重试"
+                    self._vs_stop()
+                    return
+
+                def attach() -> None:
+                    if self.quitting:
+                        return
+                    try:
+                        parent = int(self.vs_host.winfo_id())
+                        self.root.update_idletasks()
+                        gx, gy, gs = self._vs_square_geom()
+                        self._vs_title_h = _embed_vs_hwnd(hwnd, parent, gx, gy, gs)
+                        self._vs_hwnd = hwnd
+                        try:
+                            self.vs_canvas.place_forget()
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        print(f"[ui] embed vs failed: {type(e).__name__}: {e}", flush=True)
+                        self.vs_canvas.itemconfig(
+                            self.vs_hint, text="内嵌失败\n点击重试", fill=RED)
+                        self._layout_vs_square()
+
+                self.root.after(0, attach)
+            finally:
+                def done() -> None:
+                    self._vs_busy = False
+                    if err:
+                        if "浏览器" in err:
+                            try:
+                                webbrowser.open(f"{self.local_url}?shot=1")
+                            except Exception:
+                                pass
+                        self.vs_canvas.itemconfig(self.vs_hint, text=err, fill=AMBER)
+                        self._layout_vs_square()
+                self.root.after(0, done)
+
+        threading.Thread(target=work, name="vs-embed", daemon=True).start()
 
     def open_virtual_screen(self) -> None:
-        # Edge --app：本机 WebView2 白屏过，产品路径靠它；退出后点左区可再开。
-        url = self.local_url
-        size = f"{max(480, self._vs_side + 40)},{max(520, self._vs_side + 80)}"
-        proc = open_edge_app(url, size=size)
-        if proc is None:
-            webbrowser.open(url)
-            self.vs_canvas.itemconfig(self.vs_hint, text="已用浏览器打开")
-            return
-        self._vs_proc = proc
-        self._layout_vs_square()
+        # 兼容旧入口
+        self.reload_virtual_screen()
 
     def _button(self, parent, text, cmd, primary=False):
         tk = self.tk
@@ -565,6 +896,61 @@ class AgentDeckApp:
             return bool(self.stock_list.winfo_exists())
         except Exception:
             return False
+
+    def _stock_search_open(self) -> None:
+        if not self._stock_win_alive():
+            return
+        if self._stock_search_open_flag:
+            try:
+                self.ent_stock.focus_set()
+            except Exception:
+                pass
+            return
+        self._stock_search_open_flag = True
+        try:
+            self.btn_stock_add.pack_forget()
+        except Exception:
+            pass
+        # 插在列表上方，像下拉展开
+        try:
+            self.stock_search_panel.pack(
+                fill="x", pady=(self.px(6), 0), before=self.stock_list_row)
+        except Exception:
+            self.stock_search_panel.pack(fill="x", pady=(self.px(6), 0))
+        self.ent_stock.delete(0, "end")
+        self.stock_hits.delete(0, "end")
+        self._stock_hits = []
+        self.lb_stock_msg.config(text="输入代码或名称，点选或回车添加 · Esc 取消", fg=DIM)
+        try:
+            self.ent_stock.focus_set()
+        except Exception:
+            pass
+
+    def _stock_search_close(self) -> None:
+        if not self._stock_win_alive():
+            return
+        self._stock_search_open_flag = False
+        if self._stock_search_after is not None:
+            try:
+                self.root.after_cancel(self._stock_search_after)
+            except Exception:
+                pass
+            self._stock_search_after = None
+        try:
+            self.stock_search_panel.pack_forget()
+        except Exception:
+            pass
+        try:
+            self.ent_stock.delete(0, "end")
+            self.stock_hits.delete(0, "end")
+        except Exception:
+            pass
+        self._stock_hits = []
+        try:
+            self.btn_stock_add.pack(side="right")
+        except Exception:
+            pass
+        self.lb_stock_msg.config(text="点「添加」搜代码/名称；上移/下移改屏上顺序", fg=DIM)
 
     def _on_stock_query(self, _event=None) -> None:
         # 200ms 防抖：跟 dsh-stock-watch 一样，打字过程中别每键打一次盘
@@ -644,9 +1030,7 @@ class AgentDeckApp:
         except Exception:
             shown = code
         if self._stock_win_alive():
-            self.ent_stock.delete(0, "end")
-            self.stock_hits.delete(0, "end")
-            self._stock_hits = []
+            self._stock_search_close()
             self.lb_stock_msg.config(text=f"已添加 {shown}", fg=GREEN)
         self._render_stocks(cfg, quote)
 
@@ -703,10 +1087,13 @@ class AgentDeckApp:
             pass
         self.lb_stock_msg.config(text="顺序已更新", fg=GREEN)
 
-    def _stock_line(self, code: str, quote_w: Optional[list] = None) -> str:
+    def _stock_row(self, code: str,
+                   quote_w: Optional[list] = None) -> tuple[str, Optional[float]]:
+        """返回 (展示行, 涨跌幅)；涨跌幅给着色用（A 股红涨绿跌）。"""
         name = ""
         price = ""
         pct = ""
+        pc_val: Optional[float] = None
         if quote_w:
             for r in quote_w:
                 if isinstance(r, dict) and r.get("c") == code:
@@ -716,7 +1103,8 @@ class AgentDeckApp:
                     if isinstance(p, (int, float)):
                         price = f"{p:.2f}"
                     if isinstance(pc, (int, float)):
-                        pct = f"{pc:+.2f}%"
+                        pc_val = float(pc)
+                        pct = f"{pc_val:+.2f}%"
                     break
         if not name:
             try:
@@ -726,9 +1114,19 @@ class AgentDeckApp:
                         break
             except Exception:
                 pass
-        # 定宽：代码名 | 价 | 涨跌，扫一眼能对上屏
         left = f"{code}  {name}".ljust(22)
-        return f"{left}  {price:>8}  {pct:>8}".rstrip()
+        return f"{left}  {price:>8}  {pct:>8}".rstrip(), pc_val
+
+    @staticmethod
+    def _stock_pct_color(pc: Optional[float]) -> str:
+        # A 股习惯：红涨绿跌；平盘用次要色
+        if pc is None:
+            return TEXT
+        if pc > 0:
+            return RED
+        if pc < 0:
+            return GREEN
+        return MUTED
 
     def _refresh_stock_window(self) -> None:
         res = http_json("/stocks", timeout=2.0) or {}
@@ -753,12 +1151,47 @@ class AgentDeckApp:
         qw = []
         if isinstance(quote, dict):
             qw = quote.get("w") or []
-        lines = [self._stock_line(c, qw) for c in watch]
         self.stock_list.delete(0, "end")
-        for line in lines:
+        for c in watch:
+            line, pc = self._stock_row(c, qw)
             self.stock_list.insert("end", line)
+            try:
+                self.stock_list.itemconfig(
+                    self.stock_list.size() - 1, fg=self._stock_pct_color(pc))
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ 页面版式
+    def _load_water_editor(self) -> None:
+        cfg = http_json("/water", timeout=1.5)
+        data = (cfg or {}).get("config") if isinstance(cfg, dict) else None
+        if not isinstance(data, dict):
+            data = water.load()
+        try:
+            self._water_every.set(int(data.get("every", water.DEFAULT_EVERY)))
+        except Exception:
+            self._water_every.set(water.DEFAULT_EVERY)
+        self._refresh_water_btns()
+
+    def _refresh_water_btns(self) -> None:
+        cur = int(self._water_every.get())
+        for mins, b in self._water_btns.items():
+            on = mins == cur
+            b.config(bg=BLUE if on else CARD2, fg="#ffffff" if on else TEXT,
+                     activebackground=BLUE_HI if on else "#242430")
+
+    def _set_water_every(self, minutes: int) -> None:
+        res = http_post("/water", {"every": minutes}, timeout=3.0)
+        if not res or not res.get("ok"):
+            self.lb_water_msg.config(text="保存失败", fg=RED)
+            return
+        cfg = res.get("config") if isinstance(res.get("config"), dict) else {"every": minutes}
+        self._water_every.set(int(cfg.get("every", minutes)))
+        self._refresh_water_btns()
+        label = {0: "已关闭", 30: "30 分钟", 45: "45 分钟", 60: "60 分钟"}.get(
+            int(self._water_every.get()), "已保存")
+        self.lb_water_msg.config(text=label, fg=GREEN)
+
     def _load_pages_editor(self) -> None:
         cfg = http_json("/pages", timeout=1.5)
         if not cfg or not isinstance(cfg.get("config"), dict):
@@ -946,6 +1379,10 @@ class AgentDeckApp:
             return
         self.quitting = True
         try:
+            self._vs_stop()
+        except Exception:
+            pass
+        try:
             if self.tray is not None:
                 self.tray.stop()
         except Exception:
@@ -966,9 +1403,6 @@ class AgentDeckApp:
     def refresh_once(self) -> None:
         local = http_json("/local")
         pair = http_json("/pair/code")
-
-        online = local is not None
-        self.dot.itemconfig(self.dot_id, fill=GREEN if online else RED)
 
         if local:
             url = local.get("url") or self.lan_url
@@ -1009,18 +1443,32 @@ class AgentDeckApp:
             self._render_stocks(stocks["config"], stocks.get("quote"))
 
     def _render_devices(self, devs: list[dict[str, Any]]) -> None:
+        # 每秒 refresh 会打到这里；字段没变就别 destroy，否则整行闪成鬼影
+        shown = list(devs or [])[:6]
+        sig = tuple(
+            (str(d.get("id") or ""),
+             str(d.get("name") or "")[:18],
+             str(d.get("host") or ""),
+             int(d.get("port") or 0),
+             bool(d.get("online")))
+            for d in shown
+        ) + (("__more__", len(devs or [])),)
+        if sig == self._dev_sig:
+            return
+        self._dev_sig = sig
+
         tk = self.tk
         mono = self.mono
         p = self.px
         for w in self.dev_body.winfo_children():
             w.destroy()
 
-        if not devs:
+        if not shown:
             tk.Label(self.dev_body, text="设备输码成功后，这里会显示它的 IP",
                      bg=CARD, fg=DIM, font=(F_UI, 10), anchor="w").pack(fill="x")
             return
 
-        for d in devs[:6]:
+        for d in shown:
             row = tk.Frame(self.dev_body, bg=CARD)
             row.pack(fill="x", pady=p(2))
             on = bool(d.get("online"))
@@ -1044,10 +1492,10 @@ class AgentDeckApp:
             tk.Label(row, text="online" if on else "offline", bg=CARD,
                      fg=GREEN if on else DIM, font=(F_UI, 9)).pack(side="right", padx=(0, p(8)))
 
-        if len(devs) > 6:
-            tk.Label(self.dev_body, text=f"还有 {len(devs) - 6} 台",
+        n = len(devs or [])
+        if n > 6:
+            tk.Label(self.dev_body, text=f"还有 {n - 6} 台",
                      bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w").pack(fill="x", pady=(p(4), 0))
-
     def do_revoke_device(self, did: str) -> None:
         res = http_post("/devices/revoke", {"id": did}, timeout=3.0)
         if not res or not res.get("ok"):
@@ -1055,6 +1503,7 @@ class AgentDeckApp:
             return
         notice = res.get("notice") or "已解除配对"
         self.lb_hint.config(text=str(notice), fg=GREEN)
+        self._dev_sig = None  # 强制下一帧重画列表
         self.refresh_once()
 
 

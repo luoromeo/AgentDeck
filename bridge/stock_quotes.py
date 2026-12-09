@@ -339,7 +339,9 @@ def _loop() -> None:
             refresh_once()
         except Exception as e:
             print(f"[stock] refresh failed: {type(e).__name__}: {e}", flush=True)
-        _stop.wait(10 if _in_session() else 60)
+        # 盘中 3s：对齐交易所 L1 / 同花顺普通盘口快照；再短对腾讯源没收益还易限流。
+        # 盘后 60s：价不动，别空打。
+        _stop.wait(3 if _in_session() else 60)
 
 
 def start() -> None:

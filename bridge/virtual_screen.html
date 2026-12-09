@@ -718,7 +718,9 @@ function drawStocks() {
   for (let i = 0; i < 2; i++) {
     const r = ix[i] || {};
     const x = QX + i * colW;
-    stxt(r.n || r.c || '—', x, 30, 16, '#6B7280');
+    // 指数名用白：对齐固件 C_TEXT（价/% 仍走涨跌色）
+    stxt(r.n || r.c || '—', x, 30, 16, '#F5F5F5');
+
     const col = skPctCol(r.pct);
     const price = skFmtPrice(r.p);
     // 指数：价+% 左起紧贴
@@ -860,46 +862,40 @@ const ROWS = [
 ];
 
 function drawDevices() {
-  stxt('DEVICE', QX, 28, 10, '#6B7280', 'left', 500);
+  // 不写 DEVICE 标题；字号 20 对齐固件（远看要能扫清）
   ROWS.forEach((r, i) => {
-    const y = 34 + i * 56;
+    const y = 24 + i * 62;
     g.fillStyle = '#0E0E0E';
-    rrect(34, y, 412, 46, 12); g.fill();
-    stxt(r[0], 50, y + 29, 14, '#9CA3AF');
-    stxt(sEll(r[1](), 240, 14), 430, y + 29, 14, '#F5F5F5', 'right');
+    rrect(34, y, 412, 52, 12); g.fill();
+    stxt(r[0], 50, y + 33, 20, '#9CA3AF');
+    stxt(sEll(r[1](), 240, 20), 430, y + 33, 20, '#F5F5F5', 'right');
   });
   dotsFor('devices');
 }
 
 function drawSettings() {
-  stxt('SETTINGS', QX, 28, 10, '#6B7280', 'left', 500);
-
-  stxt('Brightness', 42, 38, 14, '#9CA3AF');
-  stxt(Math.round(ui.bright / 255 * 100) + '', 380, 38, 14, '#F5F5F5', 'right');
-  g.fillStyle = '#141414'; rrect(42, 70, 396, 6, 3); g.fill();
-  g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 70, 396 * ui.bright / 255, 6, 3); g.fill();
-  g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 73, 7, 0, 7); g.fill();
-
-  // 间隔只读：编辑在桌面应用，设备 SETTINGS 不再循环切换（避免双入口）
-  stxt('Water', 42, 98, 14, '#9CA3AF');
-  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 98, 14, '#9CA3AF', 'right');
+  // 不写 SETTINGS 标题；字号整体抬一档对齐固件
+  stxt('Brightness', 42, 24, 20, '#9CA3AF');
+  stxt(Math.round(ui.bright / 255 * 100) + '', 380, 24, 20, '#F5F5F5', 'right');
+  g.fillStyle = '#141414'; rrect(42, 58, 396, 8, 3); g.fill();
+  g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 58, 396 * ui.bright / 255, 8, 3); g.fill();
+  g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 62, 8, 0, 7); g.fill();
 
   [['Forget WiFi', 42], ['Reboot', 248]].forEach(([label, x]) => {
     g.strokeStyle = '#4B5563'; g.lineWidth = 1;
-    rrect(x + 0.5, 118.5, 189, 47, 14); g.stroke();
-    stxt(label, x + 95, 147, 14, '#9CA3AF', 'center', 500);
+    rrect(x + 0.5, 86.5, 189, 51, 14); g.stroke();
+    stxt(label, x + 95, 118, 20, '#9CA3AF', 'center', 500);
   });
 
-  // OTA：设备主动来电脑拉固件（firmware/src/net.cpp 的 ota_run）
-  g.fillStyle = '#141414'; rrect(42, 174, 396, 40, 14); g.fill();
-  stxt('Update firmware', 56, 199, 14, '#F5F5F5');
-  stxt('tap to install', 438, 201, 12, '#9CA3AF', 'right');
+  g.fillStyle = '#141414'; rrect(42, 152, 396, 48, 14); g.fill();
+  stxt('Update firmware', 56, 182, 20, '#F5F5F5');
+  stxt('tap to install', 438, 184, 16, '#9CA3AF', 'right');
 
-  g.fillStyle = '#0E0E0E'; rrect(42, 226, 396, 112, 16); g.fill();
-  stxt('AgentDeck', 62, 242, 14, '#F5F5F5');
-  stxt('firmware 0.3.1', 62, 264, 12, '#9CA3AF');
-  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 284, 12, '#9CA3AF');
-  stxt('bridge :8788   device :80', 62, 304, 12, '#9CA3AF');
+  g.fillStyle = '#0E0E0E'; rrect(42, 214, 396, 124, 16); g.fill();
+  stxt('AgentDeck', 62, 234, 20, '#F5F5F5');
+  stxt('firmware 0.3.1', 62, 260, 16, '#9CA3AF');
+  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 284, 16, '#9CA3AF');
+  stxt('bridge :8788   device :80', 62, 308, 16, '#9CA3AF');
 
   dotsFor('settings');
 }
@@ -1098,6 +1094,11 @@ const DEMO_SESSION = {
 const FAKE = new URLSearchParams(location.search).get('fake') === '1';
 const FAKE_STATE = {
   agg: 'wait', total: 3, needs: 1, connected: true,
+  // 截图默认版式：与 pages.DEFAULT_* 一致，dots 才不会和正文错位
+  pages: {
+    pages: ['water','stocks','quota','tasks','stats','devices'],
+    home: 'quota',
+  },
   sessions: [
     { label: '设置页加自动保存', s: 'wait', a: 'SHELL',
       d: 'firmware\\flash.cmd COM9', e: 96, n: 4,
@@ -1209,7 +1210,7 @@ cv.addEventListener('pointerup', e => {
       water.cups++; water.open = false; return;
     }
     if (pid === 'settings') {
-      // Water 行只读；间隔改在桌面应用
+      // 喝水间隔在桥接；设置页只剩设备能力，点空白无动作
       return;
     }
     if (pid !== 'tasks') return;
@@ -1247,6 +1248,11 @@ async function pollState() {
   if (DEMO_QUOTA) st.quota = DEMO_QUOTA;
   if (ONE) { st.sessions = [DEMO_SESSION]; st.total = 1; st.needs = 0; st.agg = 'work'; }
   if (st.pages) applyLayout(st.pages);
+  // 喝水间隔跟桥接 water.json 对齐（设备靠 st.we；预览读 /state.water）
+  if (st.water && typeof st.water.every === 'number') {
+    const e = st.water.every;
+    if (e === 0 || e === 30 || e === 45 || e === 60) water.every = e;
+  }
   // ?detail=1：走查详情页用（真机要手指点一下，预览没法真去点）。只自动开一次，
   // 否则点掉之后轮询又把它弹回来。
   if (SHOW_DETAIL && !detailAuto) { detail = (st.sessions || [])[0] || null; detailAuto = true; }

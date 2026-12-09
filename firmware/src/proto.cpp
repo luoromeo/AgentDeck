@@ -115,6 +115,13 @@ bool proto_feed(const char *line, Buddy *m) {
   copy_utf8(m->ota_url, sizeof(m->ota_url), doc["ota"] | "");
   copy_utf8(m->ota_ver, sizeof(m->ota_ver), doc["otv"] | "");
 
+  // 喝水间隔：电脑 water.json → st.we；缺键不改（老桥接 / 残帧别把 NVS 冲掉）
+  if (!doc["we"].isNull()) {
+    int we = doc["we"] | -1;
+    if (we == 0 || we == 30 || we == 45 || we == 60)
+      ui_water_set_every((uint8_t)we);
+  }
+
   JsonArray arr = doc["s"];
   if (arr.isNull()) return false;
 

@@ -954,7 +954,7 @@ static void clock_tick(const Buddy *m) {
 #define WATER_QUIET_FROM  23         // 23:00-08:00 不提醒（屏幕会亮，等于半夜喊人）
 #define WATER_QUIET_TO    8
 
-static lv_obj_t *wt_cups_lb, *wt_state_lb, *wt_hint_lb, *wt_row_lb;
+static lv_obj_t *wt_cups_lb, *wt_state_lb, *wt_hint_lb;
 static lv_obj_t *wt_fill, *wt_surf;              // 杯内水面：高度跟今日杯数走
 static bool     wt_open;
 static uint8_t  wt_every = WATER_MIN_DEFAULT;   // 分钟；0 = 关
@@ -1074,11 +1074,7 @@ static void water_paint() {
   }
   if (wt_every_shown != wt_every) {
     wt_every_shown = wt_every;
-    // 设置页那一行跟着走；页上的间隔已经并进状态行，改间隔时强制重刷状态。
-    if (wt_row_lb) {
-      if (wt_every) { snprintf(b, sizeof(b), "every %u min", (unsigned)wt_every); lv_label_set_text(wt_row_lb, b); }
-      else          lv_label_set_text(wt_row_lb, "off");
-    }
+    // 间隔改在桥接；这里只强迫状态行按新间隔重写。
     wt_state_key = -999;
   }
   // 状态行：间隔 + 下次提醒并一行。不再单独写 WATER / EVERY / CUPS TODAY。
@@ -1188,12 +1184,11 @@ static void water_ack_cb(lv_event_t *e) {
   water_paint();
 }
 
-static void water_cycle_cb(lv_event_t *e) {
-  (void)e;
-  static const uint8_t seq[4] = {30, 45, 60, 0};
-  int cur = 0;
-  for (int i = 0; i < 4; i++) if (seq[i] == wt_every) cur = i;
-  wt_every = seq[(cur + 1) & 3];
+void ui_water_set_every(uint8_t minutes) {
+  // 只认桥接那几个合法值；非法帧直接丢掉，别把 NVS 写成怪数字。
+  if (!(minutes == 0 || minutes == 30 || minutes == 45 || minutes == 60)) return;
+  if (wt_every == minutes) return;
+  wt_every = minutes;
   wt_due = 0;                     // 改了节奏就从新的一轮重新算
   wt_state_key = -999;
   water_save();
@@ -1399,7 +1394,8 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
   const int col_w = HEAD_W / 2;
   for (int i = 0; i < 2; i++) {
     int x = HEAD_X + i * col_w;
-    sk_ix_name[i] = mk_label(p, font_mix_16(), C_MUTED, "—", x, CONTENT_Y);
+    // 指数名用正文白：灰字在深底上扫一眼不够，价/% 自己有涨跌色
+    sk_ix_name[i] = mk_label(p, font_mix_16(), C_TEXT, "—", x, CONTENT_Y);
     lv_obj_set_width(sk_ix_name[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_name[i], LV_LABEL_LONG_DOT);
 
@@ -2112,12 +2108,13 @@ static lv_obj_t *build_devices(lv_obj_t *parent) {
   lv_obj_t *p = mk_page(parent);
 
   mk_head(p, UI_V_DEVICES);
-  mk_section(p, "DEVICE", false);
+  // 不写 DEVICE 标题：跟 Settings 一样，页本身就是设备信息
 
   for (int i = 0; i < DV_COUNT; i++) {
-    int y = 34 + i * 56;
+    // 字号加大后行距也跟着松一点，避免 20 号字贴边
+    int y = 24 + i * 62;
     lv_obj_t *r = lv_obj_create(p);
-    lv_obj_set_size(r, 412, 46);
+    lv_obj_set_size(r, 412, 52);
     lv_obj_set_pos(r, 34, y);
     lv_obj_set_style_bg_color(r, lv_color_hex(C_CARD), 0);
     lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
@@ -2126,8 +2123,8 @@ static lv_obj_t *build_devices(lv_obj_t *parent) {
     lv_obj_set_style_pad_all(r, 0, 0);
     lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
 
-    mk_label(r, font_mix_18(), C_DIM, DV_KEY[i], 16, 14);
-    dv_val[i] = mk_label(r, font_mix_18(), C_TEXT, "-", 150, 14);
+    mk_label(r, font_mix_20(), C_DIM, DV_KEY[i], 16, 14);
+    dv_val[i] = mk_label(r, font_mix_20(), C_TEXT, "-", 150, 14);
     lv_obj_set_width(dv_val[i], 246);
     lv_obj_set_style_text_align(dv_val[i], LV_TEXT_ALIGN_RIGHT, 0);
   }
@@ -2234,14 +2231,15 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_t *p = mk_page(parent);
 
   mk_head(p, UI_V_SETTINGS);
-  mk_section(p, "SETTINGS", false);
+  // 不写 SETTINGS 标题：顶栏身份已经够了；喝水间隔改在桥接，这里只留设备能力。
 
-  mk_label(p, font_mix_18(), C_DIM, "Brightness", 42, 38);
-  st_pct = mk_label(p, font_mix_18(), C_TEXT, "70", 380, 38);
+  // 设置页字号整体抬一档：这块屏远看要能扫清，宁可挤一点
+  mk_label(p, font_mix_20(), C_DIM, "Brightness", 42, 24);
+  st_pct = mk_label(p, font_mix_20(), C_TEXT, "70", 380, 24);
 
   lv_obj_t *s = lv_slider_create(p);
-  lv_obj_set_size(s, 396, 6);
-  lv_obj_set_pos(s, 42, 70);
+  lv_obj_set_size(s, 396, 8);
+  lv_obj_set_pos(s, 42, 58);
   lv_slider_set_range(s, 40, 255);
   lv_slider_set_value(s, g_bright, LV_ANIM_OFF);
   lv_obj_set_style_bg_color(s, lv_color_hex(C_TRACK), LV_PART_MAIN);
@@ -2251,49 +2249,17 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_set_style_pad_all(s, 0, LV_PART_KNOB);
   lv_obj_add_event_cb(s, bright_evt, LV_EVENT_VALUE_CHANGED, nullptr);
 
-  // 喝水间隔只读：编辑入口在桌面应用，SETTINGS 再循环切换会形成双真相。
-  lv_obj_t *wrow = lv_obj_create(p);
-  lv_obj_set_size(wrow, 396, 30);
-  lv_obj_set_pos(wrow, 42, 80);
-  lv_obj_set_style_bg_opa(wrow, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(wrow, 0, 0);
-  lv_obj_set_style_pad_all(wrow, 0, 0);
-  lv_obj_clear_flag(wrow, LV_OBJ_FLAG_SCROLLABLE);
-
-  mk_label(wrow, font_mix_18(), C_DIM, "Water", 0, 5);
-  wt_row_lb = lv_label_create(wrow);
-  lv_obj_set_style_text_font(wt_row_lb, font_mix_18(), 0);
-  lv_obj_set_style_text_color(wt_row_lb, lv_color_hex(C_DIM), 0);
-  lv_obj_set_width(wt_row_lb, 196);
-  lv_obj_set_style_text_align(wt_row_lb, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_obj_set_pos(wt_row_lb, 200, 5);
-  lv_label_set_text(wt_row_lb, "every 45 min");
-
-  mk_btn(p, 42, 118, 190, 48, "Forget WiFi", forget_evt, nullptr, true);
-  mk_btn(p, 248, 118, 190, 48, "Reboot", reboot_evt, nullptr, true);
-
-  lv_obj_t *about = lv_obj_create(p);
-  lv_obj_set_size(about, 396, 112);
-  lv_obj_set_pos(about, 42, 226);
-  lv_obj_set_style_bg_color(about, lv_color_hex(C_CARD), 0);
-  lv_obj_set_style_bg_opa(about, LV_OPA_COVER, 0);
-  lv_obj_set_style_radius(about, 16, 0);
-  lv_obj_set_style_border_width(about, 0, 0);
-  lv_obj_set_style_pad_all(about, 0, 0);
-  lv_obj_clear_flag(about, LV_OBJ_FLAG_SCROLLABLE);
-
-  mk_label(about, &lv_font_montserrat_16, C_TEXT, "AgentDeck", 20, 16);
-  mk_label(about, &lv_font_montserrat_14, C_DIM,
-           "firmware " BUDDY_FW_VERSION, 20, 38);
-  mk_label(about, &lv_font_montserrat_14, C_DIM,
-           BUDDY_CHIP_LABEL, 20, 58);
-  mk_label(about, &lv_font_montserrat_14, C_DIM,
-           "bridge :8788   device :80", 20, 78);
+  lv_obj_t *btn_fw = mk_btn(p, 42, 86, 190, 52, "Forget WiFi", forget_evt, nullptr, true);
+  lv_obj_t *btn_rb = mk_btn(p, 248, 86, 190, 52, "Reboot", reboot_evt, nullptr, true);
+  lv_obj_t *btn_fw_lb = lv_obj_get_child(btn_fw, 0);
+  lv_obj_t *btn_rb_lb = lv_obj_get_child(btn_rb, 0);
+  if (btn_fw_lb) lv_obj_set_style_text_font(btn_fw_lb, &lv_font_montserrat_20, 0);
+  if (btn_rb_lb) lv_obj_set_style_text_font(btn_rb_lb, &lv_font_montserrat_20, 0);
 
   // OTA：整行可点，左边"是什么"、右边"现在到哪一步"
   st_ota_row = lv_obj_create(p);
-  lv_obj_set_size(st_ota_row, 396, 40);
-  lv_obj_set_pos(st_ota_row, 42, 174);
+  lv_obj_set_size(st_ota_row, 396, 48);
+  lv_obj_set_pos(st_ota_row, 42, 152);
   lv_obj_set_style_bg_color(st_ota_row, lv_color_hex(C_CARD), 0);
   lv_obj_set_style_bg_opa(st_ota_row, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(st_ota_row, 14, 0);
@@ -2303,16 +2269,33 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_add_flag(st_ota_row, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(st_ota_row, ota_evt, LV_EVENT_CLICKED, NULL);
 
-  mk_label(st_ota_row, font_mix_18(), C_TEXT, "Update firmware", 14, 10);
+  mk_label(st_ota_row, font_mix_20(), C_TEXT, "Update firmware", 14, 12);
   st_ota_sub = lv_label_create(st_ota_row);
-  lv_obj_set_style_text_font(st_ota_sub, font_mix_14(), 0);
+  lv_obj_set_style_text_font(st_ota_sub, font_mix_16(), 0);
   lv_obj_set_style_text_color(st_ota_sub, lv_color_hex(C_DIM), 0);
   lv_obj_set_width(st_ota_sub, 200);
   lv_obj_set_style_text_align(st_ota_sub, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_obj_set_pos(st_ota_sub, 182, 12);
+  lv_obj_set_pos(st_ota_sub, 182, 14);
   snprintf(st_ota_txt, sizeof(st_ota_txt), "checking...");
   lv_label_set_text(st_ota_sub, st_ota_txt);
 
+  lv_obj_t *about = lv_obj_create(p);
+  lv_obj_set_size(about, 396, 124);
+  lv_obj_set_pos(about, 42, 214);
+  lv_obj_set_style_bg_color(about, lv_color_hex(C_CARD), 0);
+  lv_obj_set_style_bg_opa(about, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(about, 16, 0);
+  lv_obj_set_style_border_width(about, 0, 0);
+  lv_obj_set_style_pad_all(about, 0, 0);
+  lv_obj_clear_flag(about, LV_OBJ_FLAG_SCROLLABLE);
+
+  mk_label(about, &lv_font_montserrat_20, C_TEXT, "AgentDeck", 20, 14);
+  mk_label(about, &lv_font_montserrat_16, C_DIM,
+           "firmware " BUDDY_FW_VERSION, 20, 42);
+  mk_label(about, &lv_font_montserrat_16, C_DIM,
+           BUDDY_CHIP_LABEL, 20, 66);
+  mk_label(about, &lv_font_montserrat_16, C_DIM,
+           "bridge :8788   device :80", 20, 90);
   mk_dots(p, UI_V_SETTINGS);
   return p;
 }
