@@ -44,6 +44,9 @@ _pkg*.log
 bridge/_*.log
 bridge/_mock_code.txt
 
+# ---- brainstorm 可视化 companion 会话 ----
+.superpowers/
+
 # ---- 编辑器 / 系统 ----
 .vscode/
 .idea/
