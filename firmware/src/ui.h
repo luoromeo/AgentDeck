@@ -3,11 +3,11 @@
 #include "model.h"
 
 // 页面索引即 tileview 的列号。
-// 最左边是喝水（一天里发生最多次的小事，抬手就能记一杯），往右才是番茄钟
-// （主动开始一件事），再往右是"电脑那边在干什么"和额度。
+// 最左边是喝水（一天里发生最多次的小事，抬手就能记一杯），往右是股票
+// （扫一眼行情），再往右是额度和"电脑那边在干什么"。
 // 配对成功落在 QUOTA 而不是最左页：用户最常问的是"额度还剩多少"。
 #define UI_V_WATER     0
-#define UI_V_POMO      1
+#define UI_V_STOCKS    1   // 原 POMO 列号；番茄钟已删
 #define UI_V_QUOTA     2
 #define UI_V_TASKS     3
 #define UI_V_STATS     4
