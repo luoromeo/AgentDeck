@@ -121,6 +121,7 @@ def _http_exchange(method: str, url: str, data: bytes | None = None,
             return resp.status, body if isinstance(body, dict) else {}
         except Exception as e:
             last_err = e
+            # 超时/复位都必须扔连接：半死 keep-alive 留在池里会连着 TimeoutError。
             _http_drop(key, conn)
             if attempt == 0:
                 continue

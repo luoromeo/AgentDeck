@@ -135,10 +135,9 @@ def _read() -> list[dict[str, Any]]:
                 st, action = S_DONE, "DONE"
             else:
                 st, action = S_IDLE, "IDLE"
-            # 第二行本来写的是工作目录名（"DSH · cursor-buddy"）——那个名字对用户
-            # 没有任何意义，而且这个仓库的目录还叫改名前的旧名。换成轮次：看得
-            # 出这个会话跑了多深，也和 WB 那边 "WB · <模型>" 的写法一致。
-            detail = f"DSH · turn {turns}" if turns else "DSH"
+            # 第二行本来写工作目录名，对用户没意义；改成轮次看跑了多深。
+            # 来源靠行首图标，不再写 DSH 前缀。
+            detail = f"turn {turns}" if turns else ""
             dx = "\n".join([x for x in (cwd, f"idle {int(age)}s" if st != S_WORK else "live") if x])
             out.append({
                 "label": label[:20],

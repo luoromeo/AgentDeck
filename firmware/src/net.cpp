@@ -165,6 +165,15 @@ static bool     g_ever_up      = false; // 这次开机有没有真连上过（�
 static uint32_t g_last_up      = 0;     // 最后一次连上的时刻（判断"掉线多久算真掉线"）
 static uint32_t g_ap_at        = 0;     // SoftAP 起来的时刻：太年轻时扫必 -2
 
+// STA 仍报 CONNECTED、设备页也有 IP，但 PC 推 /api/state 全超时：射频/HTTP 假死。
+// 用"多久没成功收过一个 HTTP"当判据；到点只 WiFi.reconnect，不开 SoftAP。
+static uint32_t g_last_http_ms = 0;
+static uint32_t g_http_heal_at = 0;
+#define HTTP_QUIET_MS     45000UL
+#define HTTP_HEAL_COOL_MS 60000UL
+
+static void http_note(void) { g_last_http_ms = millis(); }
+
 // 给屏幕用的热点表：原始结果按 -1 下标过滤/去重/排序后的索引
 static int      g_ap_map[NET_MAX_AP];
 static int      g_ap_n = -1;            // -1 = 还没构建
@@ -217,6 +226,8 @@ static void send_json(int code, const String &body) {
   if (n > 0) cl.write((const uint8_t *)head, (size_t)n);
   if (body.length()) cl.write((const uint8_t *)body.c_str(), body.length());
   g_resp_keepalive = true;
+  // 任意应答都算"HTTP 还活着"：假死看门狗靠这个时间戳，不是靠 WiFi.status()。
+  http_note();
 }
 
 static void send_err(int code, const char *err, const char *msg) {
@@ -873,11 +884,25 @@ void net_tick() {
       // 表现是 hello 前 5 秒 200、之后全超时，桥接 pushFail 涨、屏上真 OFFLINE。
       // 这块屏插着电，省那点射频电不值。
       WiFi.setSleep(false);
+      // 刚连上给桥接一段宽限：还没推过也别立刻当假死。
+      if (!g_last_http_ms) g_last_http_ms = millis();
       Serial.printf("[net] sta up %s\n", info.ip);
     }
     info.rssi = (int8_t)WiFi.RSSI();
     g_ever_up = true;
     g_last_up = millis();
+
+    // 已配对却 N 秒收不到任何 HTTP：status 仍 CONNECTED 也救不了 PC 推送。
+    // 只 reconnect，不开 SoftAP（办公室桌面误进配网更糟）。
+    if (g_has_th && g_last_http_ms &&
+        (millis() - g_last_http_ms > HTTP_QUIET_MS) &&
+        (!g_http_heal_at || millis() - g_http_heal_at > HTTP_HEAL_COOL_MS)) {
+      g_http_heal_at = millis();
+      g_last_http_ms = millis();
+      WiFi.setSleep(false);
+      Serial.println("[net] http quiet -> wifi reconnect");
+      WiFi.reconnect();
+    }
   } else {
     info.sta = false;
     info.rssi = 0;

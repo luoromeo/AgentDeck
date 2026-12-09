@@ -308,11 +308,11 @@ def _read() -> list[dict[str, Any]]:
 
             title = _pick_title(r["title"], r["custom_title"], r["cwd"])
             model = (r["model"] or "").strip()
-            # 等确认的那行要写清"在等什么"，写模型名没用（那行右边已经写着 NEEDS YOU 了）
+            # 来源靠行首图标；等确认时写清"在等什么"，常态写模型名。
             if st == S_WAIT:
-                d = f"WB · {detail_tail}"
+                d = detail_tail
             else:
-                d = f"WB · {model}" if model else f"WB · {detail_tail}"
+                d = model or detail_tail
 
             # 详情页要的正文。WorkBuddy 的库里有会话元数据、没有消息正文，
             # 所以能给的实话就是"上下文用了多少 / 几条没读 / 在哪个目录"，
