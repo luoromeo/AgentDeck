@@ -157,3 +157,14 @@ $base = "file:///<repo>/bridge/virtual_screen.html"
 
 页码：0 Water / 1 Stocks / 2 Quota / 3 Tasks / 4 Stats / 5 Devices / 6 Settings，
 另外 `&cups=3` 定杯数。
+
+管理端 README 用图在 `docs/screens/admin-*.png`，由
+`docs/screens/_admin_preview.html?tab=connect|stocks|pages` 渲出（示意壳，不是真 tk 窗）：
+
+```powershell
+$edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+& $edge --headless=new --disable-gpu --hide-scrollbars --no-first-run `
+  --user-data-dir="$env:TEMP\edgeshot-admin" --virtual-time-budget=3000 `
+  --window-size=1100,680 --screenshot="docs\screens\admin-connect.png" `
+  "file:///<repo>/docs/screens/_admin_preview.html?tab=connect"
+```

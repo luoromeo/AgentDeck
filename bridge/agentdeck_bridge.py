@@ -50,6 +50,7 @@ import pages
 import pairhost
 import quota
 import stock_quotes
+import water
 import wb_tasks
 from device import DeviceLink, PairError, TokenStore
 
@@ -675,6 +676,8 @@ class Machine:
         }
         # 滑动页序：电脑 pages.json 为真相；SETTINGS 由固件钉尾，不进 pg。
         frame.update(pages.wire_fields())
+        # 喝水间隔：电脑 water.json → st.we；杯数仍只在设备记。
+        frame.update(water.wire_fields())
         # OTA：有编译产物才广告（没有就整两个键都不出现，设备显示 no computer）
         ota_url, ota_stamp = fw_info()
         if ota_url:
@@ -908,10 +911,14 @@ class Handler(BaseHTTPRequestHandler):
             # 虚拟屏股票页跟真机同一份 sk（wire 帧里也有）
             snap["sk"] = stock_quotes.frame()
             snap["pages"] = pages.load()
+            snap["water"] = water.load()
             return self._send(200, json.dumps(snap, ensure_ascii=False).encode())
         if path == "/pages":
             return self._send(200, json.dumps(
                 {"ok": True, "config": pages.load()}, ensure_ascii=False).encode())
+        if path == "/water":
+            return self._send(200, json.dumps(
+                {"ok": True, "config": water.load()}, ensure_ascii=False).encode())
         if path == "/quota":
             return self._send(200, json.dumps(quota.snapshot(), ensure_ascii=False).encode())
         if path in ("/", "/index.html"):
@@ -1184,6 +1191,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(
                 {"ok": True, "config": saved}, ensure_ascii=False).encode())
 
+        if path == "/water":
+            cfg = _body(raw)
+            try:
+                saved = water.save(cfg if isinstance(cfg, dict) else {})
+            except ValueError as e:
+                return _err(self, 400, "bad_water", str(e))
+            return self._send(200, json.dumps(
+                {"ok": True, "config": saved}, ensure_ascii=False).encode())
+
         return self._send(404, b'{"error":"not found"}')
 
 
@@ -1288,7 +1304,7 @@ def main() -> int:
 
     DEVLINK.start()
     quota.start()   # 后台 60s 采集，HTTP 线程只读缓存
-    stock_quotes.start()  # 盘中 10s / 盘后 60s 刷腾讯快照，wire() 只读缓存
+    stock_quotes.start()  # 盘中 3s / 盘后 60s 刷腾讯快照，wire() 只读缓存
 
     global PAIRHOST
     PAIRHOST = pairhost.PairHost(STORE, ARGS.http_port)

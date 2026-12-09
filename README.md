@@ -4,44 +4,68 @@
 
 - 哪个会话在跑、哪个在**等你确认**、哪个已经干完；
 - Cursor / WorkBuddy / DeepSeek Harness 的**额度还剩多少**；
-- 顺手带两个自己的小功能：**番茄钟**和**喝水提醒**（电脑关了也照常工作）；
-- 顶栏顺手显示**电池余量和充电状态**；改完固件**在设置页点一下就升级**，
-  不用再插线；按键息屏、长按关机。
+- A 股指数 + 自选行情（自选在电脑上管，屏上只展示）；
+- 顺手带**喝水提醒**（电脑关了也照常工作）；
+- 改完固件在设置页**点一下就升级**，不用再插线；按键息屏、长按关机。
 
 屏幕是微雪（Waveshare）2.16" AMOLED 480×480 圆角方屏，ESP32 主控；
-电脑端是一个 Python 桌面应用（一个小窗口显示局域网地址 + 配对码 + 托盘图标），
-在同一台机器上跑一个 HTTP 桥接服务（默认 `8788`），把状态推给设备。
+电脑端是一个 Python 桌面应用：左边虚拟屏预览，右边 **连接 / 自选 / 页面** 三个管理 Tab，
+背后跑 HTTP 桥接（默认 `8788`），把状态推给设备。
 
 > 设备是**纯 server**：它不主动连电脑，电脑按设备 IP 推。这样电脑休眠/换网络
-> 不会在设备上留下"永久连接失败"的死循环。
+> 不会在设备上留下「永久连接失败」的死循环。  
+> **管理在应用、设备只展示**——自选、页序、home 都在电脑上改；设备保留配对、WiFi、
+> 亮度、OTA、Forget WiFi、Reboot。
 
-| 喝水 | 番茄钟 | 额度 |
+| 喝水 | 股票 | 额度 |
 |---|---|---|
-| ![water](docs/screens/water.png) | ![pomo](docs/screens/pomo-run.png) | ![quota](docs/screens/quota-live.png) |
+| ![water](docs/screens/water.png) | ![stocks](docs/screens/stocks.png) | ![quota](docs/screens/quota-live.png) |
 
-| 任务 | 设备 | 设置 |
+| 任务 | 今日 | 设备 |
 |---|---|---|
-| ![tasks](docs/screens/tasks-list.png) | ![devices](docs/screens/devices.png) | ![settings](docs/screens/settings.png) |
+| ![tasks](docs/screens/tasks-list.png) | ![stats](docs/screens/stats-today.png) | ![devices](docs/screens/devices.png) |
 
-## 六个页面（左右滑动，logo 下的小点指示位置）
+| 设置 |
+|---|
+| ![settings](docs/screens/settings.png) |
 
-| # | 页面 | 说明 |
+## 设备页面（左右滑动）
+
+默认顺序如下；可在桌面应用「页面」Tab 里显隐、调序、设 home。**SETTINGS 始终钉在末尾**，关不掉。
+
+| 默认 # | 页面 | 说明 |
 |---|---|---|
-| 0 | **Water** | 点一下记一杯，杯数当天累计、落 NVS 断电不丢；**按住 0.7 秒清零**；到点自动滑到这一页 |
-| 1 | **Pomodoro** | 25 分钟专注 / 5 分钟休息，点一下开始、**按住 0.7 秒**重置 |
+| 0 | **Water** | 点一下记一杯，杯数当天累计、落 NVS；**按住约 0.7 秒清零**；到点自动滑到这一页 |
+| 1 | **Stocks** | 上证 / 深成指数 + 自选列表（价与涨跌贴右对齐） |
 | 2 | **Quota** | 三张卡：Cursor、WorkBuddy、DeepSeek Harness 的余额/已用 |
-| 3 | **Tasks** | 会话列表，按 agent 分组；`NEEDS YOU` 在等确认，`WORKING` 在跑 |
-| 4 | **Devices** | 已配对设备、在线状态、解绑 |
-| 5 | **Settings** | 亮度、喝水间隔、**固件升级**、配对码、重启/清除 |
+| 3 | **Tasks** | 会话列表，按 agent 图标区分；`Needs you` 在等确认，`Working` 在跑 |
+| 4 | **Stats** | 今日任务数 / 运行时长 / 工具调用 / 最长单次 |
+| 5 | **Devices** | 本机 WiFi、地址、电量、已连电脑名等 |
+| 6 | **Settings** | 亮度、**固件升级**、Forget WiFi / Reboot、关于（喝水间隔改在电脑「页面」Tab） |
 
-## 快速开始（电脑端）
+页序存在电脑 `%APPDATA%\AgentDeck\pages.json`，随状态帧 `st.pg` / `st.ph` 推到设备；
+设备 NVS 缓存最近一次，断网仍可按上次版式滑动。
+
+## 桌面管理端
 
 ```powershell
 python bridge\app.py
 ```
 
-窗口会告诉你三件事：局域网地址（`http://<你的IP>:8788`）、6 位配对码、已配对设备。
-点「浏览器打开」能先看一个和硬件**像素级同构**的网页虚拟屏，没有板子也能玩。
+窗口是 **左屏右控**：左边点开 480×480 虚拟屏预览（Edge `--app`），右边三个 Tab 管连接、自选和页序。
+
+| 连接 | 自选 | 页面 |
+|---|---|---|
+| ![admin-connect](docs/screens/admin-connect.png) | ![admin-stocks](docs/screens/admin-stocks.png) | ![admin-pages](docs/screens/admin-pages.png) |
+
+| Tab | 做什么 |
+|---|---|
+| **连接** | 局域网 / 本机地址（点一下复制）、6 位配对码与倒计时、换码、已配对设备列表与解除；打开虚拟屏预览 |
+| **自选** | 搜索代码/名称添加、列表上移/下移/删除；屏上股票页顺序即这里的顺序 |
+| **页面** | 喝水提醒间隔（`st.we` 推设备）、勾选功能页、上下调序、设 home；SETTINGS 灰底钉尾不可关；保存后下一帧推到设备 |
+
+虚拟屏与真机**像素级同构**（`bridge/virtual_screen.html`）：改固件 UI 必须同步改它。
+没有板子也能靠预览调版式。`8788` 网页仍可手开，只作开发旁路，日常管理走应用窗口即可。
 
 固件的编译烧录、以及**换一台电脑怎么从零把环境搭起来**，见
 **[docs/setup.md](docs/setup.md)**。
@@ -67,18 +91,22 @@ firmware/   ESP32 固件：PlatformIO + Arduino + LVGL 8.4
 docs/       设计文档（design.md）、环境配置（setup.md）、截图
 ```
 
-- `bridge/app.py` — tkinter 窗口 + 托盘，`python app.py` 的入口
-- `bridge/agentdeck_bridge.py` — HTTP 服务（`/state` `/event` `/devices` `/pair/*`）、串口推送、推送调度
-- `bridge/quota.py` — 从 Cursor 本地库解 JWT 拉额度；`dsh_tasks.py` / `wb_tasks.py` — 读 DSH、WorkBuddy 的会话状态
+- `bridge/app.py` — tkinter 管理壳（左虚拟屏 + 三 Tab）+ 托盘，`python app.py` 的入口
+- `bridge/agentdeck_bridge.py` — HTTP 服务（`/state` `/pages` `/stocks` `/devices` `/pair/*`）、串口推送、推送调度
+- `bridge/pages.py` — 屏幕滑动页版式（`pages.json` → `st.pg` / `st.ph`）
+- `bridge/stock_quotes.py` — A/ETF 行情与自选配置
+- `bridge/water.py` — 喝水提醒间隔（`water.json` → `st.we`）；杯数仍只在设备 NVS
+- `bridge/quota.py` — 从 Cursor 本地库解 JWT 拉额度；`dsh_tasks.py` / `wb_tasks.py` — 读 DSH、WorkBuddy 会话状态
 - `bridge/virtual_screen.html` — 1:1 网页虚拟屏（改固件 UI 必须同步改它）
-- `firmware/src/ui.cpp` — 全部界面（六个 tile 页 + 详情/时钟/配对三个覆盖层）
+- `firmware/src/ui.cpp` — 全部界面（功能页 + SETTINGS + 详情/时钟/配对覆盖层）
 - `firmware/src/net.cpp` — 设备侧 HTTP server、WiFi 配网、NVS 存取
-- `firmware/src/proto.cpp` — 电脑推进来的 `st` 短键 JSON 解析
+- `firmware/src/proto.cpp` — 电脑推进来的 `st` 短键 JSON 解析（含 `pg`/`ph`/`we`）
 
 ## 文档
 
 - **[docs/setup.md](docs/setup.md)** — 环境配置：新机器从零到能编译、能烧录、能配对
 - **[docs/design.md](docs/design.md)** — 设计决策与踩过的坑（含 LVGL、字体、配对协议细节）
+- **[docs/superpowers/specs/2026-12-09-bridge-admin-display-design.md](docs/superpowers/specs/2026-12-09-bridge-admin-display-design.md)** — 管理在应用、设备只展示
 - **[AGENTS.md](AGENTS.md)** — 给接手的 AI agent 看的：不变量、验证套路、已知陷阱
 
 ## 已知限制
@@ -88,6 +116,7 @@ docs/       设计文档（design.md）、环境配置（setup.md）、截图
   几乎一样但固件**不可互换**，刷之前看丝印。
 - `firmware/src/fonts/*.c` 是生成物（约 15MB），不入库；首次构建前先跑 `firmware\gen_fonts.cmd`。
 - OTA 要求电脑和板子在同一局域网、且电脑端应用在跑；跨网段/只连 AP 时拉不到固件。
+- 喝水**间隔**以电脑 `water.json` 为准推到设备；**杯数**仍只在设备本地记。SETTINGS 不再改间隔，避免双入口。
 
 ## 许可证
 
