@@ -177,7 +177,7 @@ const M = '"DejaVu Sans Mono", Consolas, monospace';
 const cv = document.getElementById('screen');
 const g = cv.getContext('2d');
 let st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] },
-           day:{ tasks:0, secs:0, tools:0, longest:0 } };
+           day:{ tasks:0, secs:0, tools:0, longest:0 }, sk:{ ix:[], w:[], stale:true } };
 let lastOk = 0;      // 上一次成功拿到 /state 的时刻：胶囊的 在线/卡住/掉线 只看它
 let t0 = performance.now();
 
@@ -239,32 +239,8 @@ function mmss(sec) {
   return m + ':' + String(s).padStart(2,'0');
 }
 
-// ---- 已配对页的公共顶栏（480 原生坐标，和固件 mk_head 同数）----
-function drawHead(pill, pillCol) {
-  stxt('AgentDeck', QX, 44, 20, '#F5F5F5', 'left', 600);
-  g.strokeStyle = hexA(pillCol, .65); g.lineWidth = 1;
-  rrect(QR - 66 + .5, 25.5, 65, 21, 10.5); g.stroke();
-  stxt(pill, QR - 33, 40, 12, pillCol, 'center', 600);
-
-  // 电量：固件挂在 lv_layer_top()（六页共用，见 ui.cpp BAT_X/BAT_Y），
-  // 外壳 24x13 在 288,29，数字右对齐到 352，充电时画一道闪电。
-  const bcol = battChg ? '#22C55E' : (battPct < 0 ? '#6B7280' : (battPct <= 15 ? '#EF4444' : '#9CA3AF'));
-  g.strokeStyle = 'rgba(75,85,99,.7)'; g.lineWidth = 1;
-  rrect(288.5, 29.5, 23, 12, 3); g.stroke();
-  g.fillStyle = 'rgba(75,85,99,.7)'; g.fillRect(312, 33, 2, 5);
-  if (battPct > 0) {
-    g.fillStyle = bcol;
-    g.fillRect(290, 31, Math.max(1, Math.round(20 * battPct / 100)), 9);
-  }
-  if (battChg) {
-    g.strokeStyle = '#050505'; g.lineWidth = 2; g.lineCap = 'round';
-    g.beginPath(); g.moveTo(302, 31); g.lineTo(298, 36); g.lineTo(301, 36); g.lineTo(298, 40);
-    g.stroke(); g.lineCap = 'butt';
-  }
-  stxt(battPct < 0 ? '--' : battPct + '%', 352, 40, 14, bcol, 'right', 500);
-  g.fillStyle = 'rgba(255,255,255,.06)';
-  g.fillRect(QX, 62, QW, 1);
-}
+// ---- 顶栏已全局去掉（对齐固件 mk_head 空实现）；保留函数以免漏改调用点 ----
+function drawHead(pill, pillCol) { /* no-op */ }
 
 // 胶囊说的是"电脑还连着没有"，跟有没有任务无关。
 // 在线 / 卡住 / 掉线，跟会话行上的「安静」不是一个词。
@@ -327,7 +303,7 @@ function drawList() {
   const rank = { ds: 0, cu: 1, wb: 2 };
   const sess = [...(st.sessions || [])].sort(
     (a, b) => (rank[a.ag] ?? 3) - (rank[b.ag] ?? 3));
-  let y = 92;
+  let y = 34;  // 去顶栏后上移，对齐固件 list
   let prev = null;
   sess.slice(0, 5).forEach((s) => {
     if (prev && s.ag !== prev) y += 8;
@@ -663,83 +639,57 @@ function qRow(q, y) {
   }
 }
 
-// ---- 页 0 · 番茄钟 ----
-// 设备上的计时跑在固件里（ui.cpp 的 pomo_tick），网页这份只是为了走查版式：
-// 同样的 25/5 分钟、同样的三种颜色、同样"到点不自动开跑"。
-const POMO_FOCUS = 1500, POMO_BREAK = 300;
-const pomo = { st: 'ready', run: false, left: POMO_FOCUS, end: 0, done: 0, fresh: false };
-
-function pomoTotal() { return pomo.st === 'break' ? POMO_BREAK : POMO_FOCUS; }
-
-// 走查用：?pomo=run|paused|break 把计时器摆到某个状态，省得真等 25 分钟
-(function seedPomo() {
-  const s = new URLSearchParams(location.search).get('pomo');
-  if (!s) return;
-  if (s === 'run')    { pomo.st = 'focus'; pomo.left = 1024; pomo.end = Date.now() + 1024e3; pomo.run = true; }
-  if (s === 'paused') { pomo.st = 'focus'; pomo.left = 683; pomo.done = 2; }
-  if (s === 'break')  { pomo.st = 'break'; pomo.left = 245; pomo.done = 3; pomo.end = Date.now() + 245e3; pomo.run = true; }
-})();
-
-function pomoTick() {
-  if (!pomo.run) return;
-  const left = Math.ceil((pomo.end - Date.now()) / 1000);
-  if (left > 0) { pomo.left = left; return; }
-  pomo.run = false; pomo.fresh = true;
-  if (pomo.st === 'focus') { pomo.done++; pomo.st = 'break'; pomo.left = POMO_BREAK; }
-  else                     { pomo.st = 'focus'; pomo.left = POMO_FOCUS; }
+// ---- 页 1 · STOCKS（原番茄钟列）----
+// 对齐固件 build_stocks / stocks_paint：指数两列固定，自选可滚（预览只画可见行）。
+function skPctCol(pct) {
+  if (pct == null || Number.isNaN(pct)) return '#9CA3AF';
+  if (pct > 0.0005) return '#EF4444';
+  if (pct < -0.0005) return '#22C55E';
+  return '#9CA3AF';
 }
+function skFmtPrice(p) {
+  if (p == null || Number.isNaN(p)) return '—';
+  if (p >= 1000) return p.toFixed(0);
+  if (p >= 100) return p.toFixed(1);
+  return p.toFixed(2);
+}
+function skFmtPct(pct) {
+  if (pct == null || Number.isNaN(pct)) return '—';
+  const s = (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%';
+  return s;
+}
+function drawStocks() {
+  const sk = (st && st.sk) || {};
+  const ix = sk.ix || [];
+  const watch = sk.w || [];
+  const colW = QW / 2;
+  for (let i = 0; i < 2; i++) {
+    const r = ix[i] || {};
+    const x = QX + i * colW;
+    stxt(r.n || r.c || '—', x, 28, 14, '#6B7280');
+    const col = skPctCol(r.pct);
+    stxt(skFmtPrice(r.p), x, 54, 18, col, 'left', 600);
+    stxt(skFmtPct(r.pct), x + colW - 8, 54, 16, col, 'right');
+  }
+  if (sk.stale) stxt('延时', QR - 8, 28, 12, '#F59E0B', 'right');
+  g.fillStyle = 'rgba(255,255,255,.06)';
+  g.fillRect(QX, 70, QW, 1);
 
-function pomoTap() {
-  if (pomo.run) {
-    pomo.left = Math.max(0, Math.ceil((pomo.end - Date.now()) / 1000));
-    pomo.run = false; pomo.fresh = false;
+  if (!sk.ix && !watch.length) {
+    stxt('waiting for quotes…', QX + QW / 2, 220, 14, '#9CA3AF', 'center');
+  } else if (!watch.length) {
+    stxt('waiting for quotes…', QX + QW / 2, 220, 14, '#9CA3AF', 'center');
   } else {
-    if (pomo.st === 'ready') { pomo.st = 'focus'; pomo.left = POMO_FOCUS; }
-    if (pomo.left <= 0) pomo.left = pomoTotal();
-    pomo.end = Date.now() + pomo.left * 1000;
-    pomo.run = true; pomo.fresh = false;
+    const maxRows = Math.floor((430 - 78) / 46);
+    watch.slice(0, maxRows).forEach((r, i) => {
+      const y = 78 + i * 46;
+      stxt(r.n || r.c || '—', QX, y + 18, 16, '#F5F5F5');
+      stxt(r.c || '', QX, y + 36, 12, '#6B7280');
+      const col = skPctCol(r.pct);
+      stxt(skFmtPrice(r.p), QX + 280, y + 28, 16, col, 'right');
+      stxt(skFmtPct(r.pct), QR, y + 28, 16, col, 'right');
+    });
   }
-}
-
-function pomoReset() {
-  pomo.run = false; pomo.fresh = false; pomo.st = 'ready'; pomo.left = POMO_FOCUS;
-}
-
-function drawPomo() {
-  stxt('POMODORO', QX, 84, 10, '#6B7280', 'left', 500);
-  stxt('CYCLE ' + pomo.done, QR, 84, 10, '#6B7280', 'right', 500);
-
-  const cx = 240, cy = 240, R = 141, LW = 14;
-
-  g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2);
-  g.strokeStyle = '#141414'; g.lineWidth = LW; g.stroke();
-
-  // 环表示"还剩多少"：从 12 点顺时针，越跑越短（与固件 lv_arc_set_angles 同向）
-  const frac = pomo.st === 'ready' ? 0 : pomo.left / pomoTotal();
-  if (frac > 0) {
-    g.beginPath();
-    g.arc(cx, cy, R, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
-    g.strokeStyle = pomo.st === 'break' ? '#22C55E' : (pomo.run ? '#F59E0B' : '#8A6A1F');
-    g.lineWidth = LW; g.lineCap = 'round'; g.stroke(); g.lineCap = 'butt';
-  }
-
-  const mm = String(Math.floor(pomo.left / 60)).padStart(2, '0');
-  const ss = String(pomo.left % 60).padStart(2, '0');
-  stxt(mm + ':' + ss, cx, cy + 2, 48, '#F5F5F5', 'center', 600);
-
-  let ph;
-  if (pomo.st === 'break') ph = pomo.run ? 'BREAK' : (pomo.fresh ? 'BREAK' : 'PAUSED');
-  else                     ph = pomo.st === 'ready' ? 'FOCUS' : (pomo.run ? 'FOCUS' : 'PAUSED');
-  stxt(ph, cx, cy + 42, 16, pomo.st === 'break' ? '#22C55E' : '#9CA3AF', 'center');
-
-  let hint;
-  if (pomo.run)                     hint = 'tap to pause';
-  else if (pomo.st === 'ready')     hint = 'tap to start  ·  hold to reset';
-  else if (pomo.fresh)              hint = pomo.st === 'break' ? 'focus done  ·  start the break'
-                                                             : 'break done  ·  start the next one';
-  else                              hint = 'tap to resume  ·  hold to reset';
-  stxt(hint, 240, 413, 12, '#9CA3AF', 'center');
-
   dots(7, 1);
 }
 
@@ -804,10 +754,10 @@ function drawQuota() {
   // 自己用：不写 QUOTA / USED，卡本身已经说明一切（跟固件 build_quota 对齐）
 
   if (!items.length) {
-    stxt('waiting for the bridge…', QX + QW / 2, 272, 13, '#9CA3AF', 'center');
+    stxt('waiting for the bridge…', QX + QW / 2, 210, 13, '#9CA3AF', 'center');
   } else {
-    // 一家一张卡：图元 + 名字 + 大号百分比 + 粗进度条（92 起，卡高 98，间距 8）
-    items.slice(0, 3).forEach((q, i) => qRow(q, 92 + i * 106));
+    // 一家一张卡：去顶栏后从 34 起（对齐固件 Q_ROW_Y）
+    items.slice(0, 3).forEach((q, i) => qRow(q, 34 + i * 106));
   }
 
   qNav(2);
@@ -830,7 +780,7 @@ function drawStats() {
     ['TOOLS', String(d.tools ?? 0), 'tool / step calls'],
     ['LONGEST', fmtDaySecs(d.longest || 0), 'single run'],
   ];
-  const gap = 12, cw = (QW - gap) / 2, ch = 156, y0 = 84;
+  const gap = 12, cw = (QW - gap) / 2, ch = 156, y0 = 26;
   cards.forEach((c, i) => {
     const col = i % 2, row = (i / 2) | 0;
     const x = QX + col * (cw + gap), y = y0 + row * (ch + gap);
@@ -852,9 +802,9 @@ const ROWS = [
 ];
 
 function drawDevices() {
-  stxt('DEVICE', QX, 84, 10, '#6B7280', 'left', 500);
+  stxt('DEVICE', QX, 28, 10, '#6B7280', 'left', 500);
   ROWS.forEach((r, i) => {
-    const y = 92 + i * 56;
+    const y = 34 + i * 56;
     g.fillStyle = '#0E0E0E';
     rrect(34, y, 412, 46, 12); g.fill();
     stxt(r[0], 50, y + 29, 14, '#9CA3AF');
@@ -864,34 +814,34 @@ function drawDevices() {
 }
 
 function drawSettings() {
-  stxt('SETTINGS', QX, 84, 10, '#6B7280', 'left', 500);
+  stxt('SETTINGS', QX, 28, 10, '#6B7280', 'left', 500);
 
-  stxt('Brightness', 42, 96, 14, '#9CA3AF');
-  stxt(Math.round(ui.bright / 255 * 100) + '', 380, 96, 14, '#F5F5F5', 'right');
-  g.fillStyle = '#141414'; rrect(42, 128, 396, 6, 3); g.fill();
-  g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 128, 396 * ui.bright / 255, 6, 3); g.fill();
-  g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 131, 7, 0, 7); g.fill();
+  stxt('Brightness', 42, 38, 14, '#9CA3AF');
+  stxt(Math.round(ui.bright / 255 * 100) + '', 380, 38, 14, '#F5F5F5', 'right');
+  g.fillStyle = '#141414'; rrect(42, 70, 396, 6, 3); g.fill();
+  g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 70, 396 * ui.bright / 255, 6, 3); g.fill();
+  g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 73, 7, 0, 7); g.fill();
 
   // 喝水提醒：整行可点，30 / 45 / 60 / off 循环（设备上没有下拉框）
-  stxt('Water', 42, 156, 14, '#9CA3AF');
-  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 156, 14, '#F5F5F5', 'right');
+  stxt('Water', 42, 98, 14, '#9CA3AF');
+  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 98, 14, '#F5F5F5', 'right');
 
   [['Forget WiFi', 42], ['Reboot', 248]].forEach(([label, x]) => {
     g.strokeStyle = '#4B5563'; g.lineWidth = 1;
-    rrect(x + 0.5, 176.5, 189, 47, 14); g.stroke();
-    stxt(label, x + 95, 205, 14, '#9CA3AF', 'center', 500);
+    rrect(x + 0.5, 118.5, 189, 47, 14); g.stroke();
+    stxt(label, x + 95, 147, 14, '#9CA3AF', 'center', 500);
   });
 
   // OTA：设备主动来电脑拉固件（firmware/src/net.cpp 的 ota_run）
-  g.fillStyle = '#141414'; rrect(42, 232, 396, 40, 14); g.fill();
-  stxt('Update firmware', 56, 257, 14, '#F5F5F5');
-  stxt('tap to install', 438, 259, 12, '#9CA3AF', 'right');
+  g.fillStyle = '#141414'; rrect(42, 174, 396, 40, 14); g.fill();
+  stxt('Update firmware', 56, 199, 14, '#F5F5F5');
+  stxt('tap to install', 438, 201, 12, '#9CA3AF', 'right');
 
-  g.fillStyle = '#0E0E0E'; rrect(42, 284, 396, 112, 16); g.fill();
-  stxt('AgentDeck', 62, 300, 14, '#F5F5F5');
-  stxt('firmware 0.3.1', 62, 322, 12, '#9CA3AF');
-  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 342, 12, '#9CA3AF');
-  stxt('bridge :8788   device :80', 62, 362, 12, '#9CA3AF');
+  g.fillStyle = '#0E0E0E'; rrect(42, 226, 396, 112, 16); g.fill();
+  stxt('AgentDeck', 62, 242, 14, '#F5F5F5');
+  stxt('firmware 0.3.1', 62, 264, 12, '#9CA3AF');
+  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 284, 12, '#9CA3AF');
+  stxt('bridge :8788   device :80', 62, 304, 12, '#9CA3AF');
 
   dots(7, 6);
 }
@@ -902,7 +852,7 @@ function drawSettings() {
 let detail = null;
 let detailAuto = false;
 
-function rowRect(i) { return { x: 34, y: 92 + i * 82, w: 412, h: 72 }; }
+function rowRect(i) { return { x: 34, y: 34 + i * 82, w: 412, h: 72 }; }
 
 function wrapText(text, maxPx, size) {
   sf(size);
@@ -1041,11 +991,9 @@ function draw() {
   } else if (SHOW_CLOCK) {
     drawClock();
   } else {
-    const [p, c] = linkPill();
-    drawHead(p, c);
-    pomoTick();                       // 自己的计时器：和设备的 pomo_tick 一样每帧看一眼
+    drawHead();                       // no-op：顶栏已去掉
     if (ui.page === 0)      drawWater();
-    else if (ui.page === 1) drawPomo();
+    else if (ui.page === 1) drawStocks();
     else if (ui.page === 2) drawQuota();
     else if (ui.page === 3) drawTasks();
     else if (ui.page === 4) drawStats();
@@ -1105,6 +1053,19 @@ const FAKE_STATE = {
     { name: 'DEEPSEEK',  pct: -1, value: '¥8.54',         sub: 'balance · available' },
   ] },
   day: { tasks: 7, secs: 9420, tools: 128, longest: 2145 },
+  sk: {
+    ix: [
+      { c: 'sh000001', n: '上证指数', p: 3628.5, pct: -0.30 },
+      { c: 'sz399001', n: '深证成指', p: 10691.11, pct: -0.72 },
+    ],
+    w: [
+      { c: 'sh600519', n: '贵州茅台', p: 1515.0, pct: 0.87 },
+      { c: 'sz000001', n: '平安银行', p: 11.62, pct: -0.43 },
+      { c: 'sh601318', n: '中国平安', p: 48.20, pct: 1.12 },
+    ],
+    ts: 1733700000,
+    stale: false,
+  },
 };
 const DEMO_QUOTA = (() => {
   if (!DEMO) return null;
@@ -1156,8 +1117,7 @@ cv.addEventListener('pointerdown', e => {
   // 再也不发；固件里改成 PRESSING 自己算，这里跟着对齐 700ms / 18px。
   holdTimer = setTimeout(() => {
     if (dragX === null || !ui.paired || detail) return;
-    if (ui.page === 1) { pomoReset(); dragX = null; }
-    else if (ui.page === 0) { waterReset(); dragX = null; }
+    if (ui.page === 0) { waterReset(); dragX = null; }
   }, 700);
 });
 cv.addEventListener('pointermove', e => {
@@ -1185,10 +1145,9 @@ cv.addEventListener('pointerup', e => {
       if (water.resetAt && Date.now() - water.resetAt < 500) return;
       water.cups++; water.open = false; return;
     }
-    if (ui.page === 1) { pomoTap(); return; }   // 番茄钟：整页都是按钮
     if (ui.page === 6) {                        // 设置页：点 Water 那行换节奏
       const p = canvasPoint480(e);
-      if (p.y >= 146 && p.y <= 176) {
+      if (p.y >= 80 && p.y <= 110) {
         const seq = [30, 45, 60, 0];
         let k = seq.indexOf(water.every); if (k < 0) k = 1;
         water.every = seq[(k + 1) % 4];
@@ -1222,7 +1181,7 @@ async function pollState() {
     lastOk = Date.now();     // 能拿到 /state = 电脑连着，胶囊看的是这个时间
   } catch (e) {
     st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ items:[] },
-           day:{ tasks:0, secs:0, tools:0, longest:0 } };
+           day:{ tasks:0, secs:0, tools:0, longest:0 }, sk:{ ix:[], w:[], stale:true } };
   }
   if (FAKE) { st = JSON.parse(JSON.stringify(FAKE_STATE)); lastOk = Date.now(); }
   if (DEMO_QUOTA) st.quota = DEMO_QUOTA;
@@ -1344,7 +1303,7 @@ async function pollDevices() {  try {
 }
 
 /* ---------- 设备形态演示：配对页 / 三页滑动 ---------- */
-const PAGE_NAME = ['Water', 'Pomodoro', 'Quota', 'Tasks', 'Stats', 'Devices', 'Settings'];
+const PAGE_NAME = ['Water', 'Stocks', 'Quota', 'Tasks', 'Stats', 'Devices', 'Settings'];
 
 function syncUiPanel() {
   document.getElementById('v-page').textContent = ui.paired ? PAGE_NAME[ui.page] : 'Pair';

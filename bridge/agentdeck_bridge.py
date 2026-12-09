@@ -908,6 +908,8 @@ class Handler(BaseHTTPRequestHandler):
             snap["quota"] = quota.snapshot()
             # 网页预览的离线时钟页要用同一份地点（设备是从帧里的 wx 拿的）
             snap["wx"] = dict(WX)
+            # 虚拟屏股票页跟真机同一份 sk（wire 帧里也有）
+            snap["sk"] = stock_quotes.frame()
             return self._send(200, json.dumps(snap, ensure_ascii=False).encode())
         if path == "/quota":
             return self._send(200, json.dumps(quota.snapshot(), ensure_ascii=False).encode())
