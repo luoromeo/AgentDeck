@@ -1138,9 +1138,10 @@ static lv_obj_t *build_water(lv_obj_t *parent) {
 // 页 · STOCKS（原番茄钟列）
 // ---------------------------------------------------------------------------
 // 行情只画不拉：电脑推 st.sk。指数条固定在顶，自选可滚——列表长时别把指数顶走。
-#define SK_IX_H     70
-#define SK_ROW_H    46
-#define SK_LIST_Y   78
+// 字号偏大、行偏高：一臂距离扫一眼，别把半屏留给空白。
+#define SK_IX_H     100
+#define SK_ROW_H    60
+#define SK_LIST_Y   108
 #define SK_LIST_H   (430 - SK_LIST_Y)   // 底到 dots 上方
 #define SK_UP       0xEF4444
 #define SK_DN       0x22C55E
@@ -1159,14 +1160,15 @@ static uint32_t sk_pct_col(float pct) {
 }
 
 static void sk_fmt_price(char *b, size_t n, float p) {
-  if (isnan(p)) { snprintf(b, n, "—"); return; }
+  // 缺数用 ASCII "-"：价走 Montserrat，没有汉字/破折号字形
+  if (isnan(p)) { snprintf(b, n, "-"); return; }
   if (p >= 1000.0f) snprintf(b, n, "%.0f", (double)p);
   else if (p >= 100.0f) snprintf(b, n, "%.1f", (double)p);
   else snprintf(b, n, "%.2f", (double)p);
 }
 
 static void sk_fmt_pct(char *b, size_t n, float pct) {
-  if (isnan(pct)) { snprintf(b, n, "—"); return; }
+  if (isnan(pct)) { snprintf(b, n, "-"); return; }
   snprintf(b, n, "%+.2f%%", (double)pct);
 }
 
@@ -1223,24 +1225,23 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
   lv_obj_t *p = mk_page(parent);
   mk_head(p, UI_V_STOCKS);
 
-  // 指数：左右两列，占原顶栏高度，固定不滚
+  // 指数：左右两列固定不滚；价用 30 号数字体，涨跌跟在价下面，一臂也能看清
   const int col_w = HEAD_W / 2;
   for (int i = 0; i < 2; i++) {
     int x = HEAD_X + i * col_w;
-    sk_ix_name[i] = mk_label(p, font_mix_14(), C_MUTED, "—", x, CONTENT_Y);
+    sk_ix_name[i] = mk_label(p, font_mix_16(), C_MUTED, "—", x, CONTENT_Y);
     lv_obj_set_width(sk_ix_name[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_name[i], LV_LABEL_LONG_DOT);
 
-    sk_ix_price[i] = mk_label(p, font_mix_18(), C_TEXT, "—", x, CONTENT_Y + 22);
-    lv_obj_set_width(sk_ix_price[i], col_w - 72);
+    sk_ix_price[i] = mk_label(p, &lv_font_montserrat_30, C_TEXT, "—", x, CONTENT_Y + 26);
+    lv_obj_set_width(sk_ix_price[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_price[i], LV_LABEL_LONG_CLIP);
 
-    sk_ix_pct[i] = mk_label(p, font_mix_16(), C_DIM, "—", x + col_w - 88, CONTENT_Y + 24);
-    lv_obj_set_width(sk_ix_pct[i], 80);
-    lv_obj_set_style_text_align(sk_ix_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
+    sk_ix_pct[i] = mk_label(p, font_mix_18(), C_DIM, "—", x, CONTENT_Y + 64);
+    lv_obj_set_width(sk_ix_pct[i], col_w - 8);
   }
 
-  sk_stale_lb = mk_label(p, font_mix_12(), C_ACC, "延时", HEAD_R - 48, CONTENT_Y);
+  sk_stale_lb = mk_label(p, font_mix_14(), C_ACC, "延时", HEAD_R - 52, CONTENT_Y);
   show(sk_stale_lb, false);
 
   lv_obj_t *hr = lv_obj_create(p);
@@ -1274,25 +1275,26 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     lv_obj_set_style_pad_all(sk_row[i], 0, 0);
     lv_obj_clear_flag(sk_row[i], LV_OBJ_FLAG_SCROLLABLE);
 
-    sk_r_name[i] = mk_label(sk_row[i], font_mix_16(), C_TEXT, "", 0, 4);
-    lv_obj_set_width(sk_r_name[i], 160);
+    // 左：名+码两行；右：价在上、涨跌在下——行高 60 刚好塞满，不再中间悬空
+    sk_r_name[i] = mk_label(sk_row[i], font_mix_18(), C_TEXT, "", 0, 6);
+    lv_obj_set_width(sk_r_name[i], 180);
     lv_label_set_long_mode(sk_r_name[i], LV_LABEL_LONG_DOT);
 
-    sk_r_code[i] = mk_label(sk_row[i], font_mix_12(), C_MUTED, "", 0, 26);
-    lv_obj_set_width(sk_r_code[i], 160);
+    sk_r_code[i] = mk_label(sk_row[i], font_mix_14(), C_MUTED, "", 0, 34);
+    lv_obj_set_width(sk_r_code[i], 180);
 
-    sk_r_price[i] = mk_label(sk_row[i], font_mix_16(), C_TEXT, "", 170, 12);
-    lv_obj_set_width(sk_r_price[i], 110);
+    sk_r_price[i] = mk_label(sk_row[i], &lv_font_montserrat_20, C_TEXT, "", 190, 6);
+    lv_obj_set_width(sk_r_price[i], HEAD_W - 190);
     lv_obj_set_style_text_align(sk_r_price[i], LV_TEXT_ALIGN_RIGHT, 0);
 
-    sk_r_pct[i] = mk_label(sk_row[i], font_mix_16(), C_DIM, "", 290, 12);
-    lv_obj_set_width(sk_r_pct[i], 110);
+    sk_r_pct[i] = mk_label(sk_row[i], font_mix_18(), C_DIM, "", 190, 32);
+    lv_obj_set_width(sk_r_pct[i], HEAD_W - 190);
     lv_obj_set_style_text_align(sk_r_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
 
     show(sk_row[i], false);
   }
 
-  sk_empty = mk_label(p, font_mix_14(), C_DIM, "waiting for quotes…", HEAD_X, 200);
+  sk_empty = mk_label(p, font_mix_18(), C_DIM, "waiting for quotes…", HEAD_X, 220);
   lv_obj_set_width(sk_empty, HEAD_W);
   lv_obj_set_style_text_align(sk_empty, LV_TEXT_ALIGN_CENTER, 0);
 
