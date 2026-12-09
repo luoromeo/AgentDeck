@@ -162,6 +162,44 @@ bool proto_feed(const char *line, Buddy *m) {
     m->day_on      = true;
   }
 
+  // 股票快照：有 sk 才开页；p/pct 缺省用 NAN，UI 才能画 "—" 而不是 0.00。
+  JsonObject sk = doc["sk"];
+  if (!sk.isNull()) {
+    m->sk_on = true;
+    m->sk_stale = sk["stale"] | false;
+    for (uint8_t i = 0; i < 2; i++) {
+      m->sk_ix[i].code[0] = 0;
+      m->sk_ix[i].name[0] = 0;
+      m->sk_ix[i].price = NAN;
+      m->sk_ix[i].pct = NAN;
+    }
+    JsonArray ix = sk["ix"];
+    uint8_t i = 0;
+    if (!ix.isNull()) {
+      for (JsonObject it : ix) {
+        if (i >= 2) break;
+        copy_utf8(m->sk_ix[i].code, sizeof(m->sk_ix[i].code), it["c"] | "");
+        copy_utf8(m->sk_ix[i].name, sizeof(m->sk_ix[i].name), it["n"] | "");
+        if (!it["p"].isNull()) m->sk_ix[i].price = (float)(it["p"] | 0.0);
+        if (!it["pct"].isNull()) m->sk_ix[i].pct = (float)(it["pct"] | 0.0);
+        i++;
+      }
+    }
+    JsonArray wa = sk["w"];
+    uint8_t n_w = 0;
+    if (!wa.isNull()) {
+      for (JsonObject it : wa) {
+        if (n_w >= BUDDY_MAX_STOCKS) break;
+        copy_utf8(m->sk_w[n_w].code, sizeof(m->sk_w[n_w].code), it["c"] | "");
+        copy_utf8(m->sk_w[n_w].name, sizeof(m->sk_w[n_w].name), it["n"] | "");
+        m->sk_w[n_w].price = it["p"].isNull() ? NAN : (float)(it["p"] | 0.0);
+        m->sk_w[n_w].pct = it["pct"].isNull() ? NAN : (float)(it["pct"] | 0.0);
+        n_w++;
+      }
+    }
+    m->sk_wn = n_w;
+  }
+
   // 走势线打点：15 秒一个。没满之前往后追加（线从左往右长出来），满了整体左移。
   // 和 bridge/quota.py 的 tick() 是同一套规则，网页预览才不会和真机长得不一样。
   uint32_t now = millis();
