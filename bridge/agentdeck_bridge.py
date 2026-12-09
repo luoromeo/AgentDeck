@@ -620,13 +620,7 @@ class Machine:
             # 见 dsh_tasks.py。三家的行共用同一套状态词。
             merged = sorted(cur + wb_tasks.rows() + dsh_tasks.rows(),
                             key=lambda r: (-URGENCY.get(r["s"], 0), -r.get("_at", 0)))[:MAX_SESSIONS]
-            # 只有两家任务同时在屏上时才给 Cursor 的行加前缀，
-            # 否则单跑 Cursor 的时候每条命令前面都会多一个没用的 "CU · "
-            # 这里不截断：wire() 发列表时自己截 40，detail() 发详情时截 170。
-            if any(r.get("ag") == "wb" for r in merged):
-                for r in merged:
-                    if r.get("ag") == "cu":
-                        r["d"] = f"CU · {r['d']}" if r["d"] else "CU"
+            # 副标题不再加 CU/WB/DSH 前缀：行首已有品牌图标（design.md §19）。
             # 今日统计：子 agent 不进 TASKS。屏上已归并到父会话，再各算一条会虚高
             # （今天就因此从十几涨到 20）。secs/tools 跟父会话走即可。
             day_rows = []
