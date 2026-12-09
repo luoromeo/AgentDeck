@@ -46,6 +46,7 @@ from typing import Any, Optional
 import day_stats
 import device
 import dsh_tasks
+import pages
 import pairhost
 import quota
 import stock_quotes
@@ -672,6 +673,8 @@ class Machine:
             # 股票页：空也发，固件靠 sk_on 清掉陈旧行，而不是"缺键就留旧值"。
             "sk": stock_quotes.frame(),
         }
+        # 滑动页序：电脑 pages.json 为真相；SETTINGS 由固件钉尾，不进 pg。
+        frame.update(pages.wire_fields())
         # OTA：有编译产物才广告（没有就整两个键都不出现，设备显示 no computer）
         ota_url, ota_stamp = fw_info()
         if ota_url:
@@ -904,7 +907,11 @@ class Handler(BaseHTTPRequestHandler):
             snap["wx"] = dict(WX)
             # 虚拟屏股票页跟真机同一份 sk（wire 帧里也有）
             snap["sk"] = stock_quotes.frame()
+            snap["pages"] = pages.load()
             return self._send(200, json.dumps(snap, ensure_ascii=False).encode())
+        if path == "/pages":
+            return self._send(200, json.dumps(
+                {"ok": True, "config": pages.load()}, ensure_ascii=False).encode())
         if path == "/quota":
             return self._send(200, json.dumps(quota.snapshot(), ensure_ascii=False).encode())
         if path in ("/", "/index.html"):
@@ -1166,6 +1173,16 @@ class Handler(BaseHTTPRequestHandler):
                 "quote": stock_quotes.frame(),
             }
             return self._send(200, json.dumps(body, ensure_ascii=False).encode())
+
+        if path == "/pages":
+            # 应用「页面」Tab 保存版式；下一帧 st 就会带新的 pg/ph。
+            cfg = _body(raw)
+            try:
+                saved = pages.save(cfg if isinstance(cfg, dict) else {})
+            except ValueError as e:
+                return _err(self, 400, "bad_pages", str(e))
+            return self._send(200, json.dumps(
+                {"ok": True, "config": saved}, ensure_ascii=False).encode())
 
         return self._send(404, b'{"error":"not found"}')
 
