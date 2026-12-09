@@ -13,11 +13,9 @@ AgentDeck 桌面应用
 高 DPI：启动即声明 per-monitor DPI 感知，并按实际 DPI 同时放大窗口与字体，
 否则 150% 缩放的屏上会被系统位图拉伸，字发虚、窗口尺寸对不上。
 
-窗口职责（按重要性）：
-  1. 局域网地址（IP:端口）—— 手动在浏览器打开、手抄进设备都靠它
-  2. 6 位配对码 + 倒计时 —— 设备开机输码就在这一屏
-  3. 已配对设备的 IP 与在线状态
-  4. 三个动作：浏览器打开 / 独立窗口打开 / 换配对码
+窗口职责（B2 壳）：
+  左：虚拟屏预览入口（Edge --app 托管 virtual_screen.html，等比缩放示意）
+  右：连接 / 自选 / 页面 三 Tab —— 管理在应用，设备只展示
 
 用法：
     python app.py                # 开发
@@ -41,6 +39,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Optional
 
+import pages
 import stock_quotes
 
 HERE = Path(__file__).resolve().parent
@@ -51,8 +50,19 @@ PORT = 8788
 BASE = f"http://127.0.0.1:{PORT}"
 VERSION = "0.3.1"      # 与固件 BUDDY_FW_VERSION 同步
 
-W_BASE = 840
-H_BASE = 606  # +80：给 STOCKS 卡留位，避免底栏被裁切
+# 左虚拟屏区 + 右管理 Tab；逻辑坐标，再乘 DPI scale
+W_BASE = 1080
+H_BASE = 640
+
+# 页面 Tab：与 pages.APP_PAGES / 固件 UI_V_* 对齐（SETTINGS 钉尾不可关）
+PAGE_LABELS = {
+    "water": "喝水",
+    "stocks": "股票",
+    "quota": "额度",
+    "tasks": "任务",
+    "stats": "今日",
+    "devices": "设备",
+}
 
 LOG_PATH = Path(os.environ.get("APPDATA", str(Path.home()))) / "AgentDeck" / "app.log"
 
@@ -147,17 +157,22 @@ def lan_ip() -> str:
         s.close()
 
 
-def open_edge_app(url: str) -> bool:
-    """Edge 的 --app 模式：没有地址栏，看起来就是一个独立应用窗口。"""
+def open_edge_app(url: str, size: str = "520,560") -> Optional[subprocess.Popen]:
+    """Edge 的 --app 模式：没有地址栏，看起来就是一个独立应用窗口。
+
+    返回 Popen 以便主窗知道预览还在不在；失败返回 None。
+    """
     for exe in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
                 r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"):
         if os.path.exists(exe):
             try:
-                subprocess.Popen([exe, f"--app={url}", "--window-size=1120,880"], close_fds=True)
-                return True
+                return subprocess.Popen(
+                    [exe, f"--app={url}", f"--window-size={size}"],
+                    close_fds=True,
+                )
             except OSError:
                 continue
-    return False
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +219,14 @@ class AgentDeckApp:
         self.local_url = f"http://127.0.0.1:{PORT}/"
         self._rot_busy = False
         self._hid_hint = False      # 首次最小化时提示一次"退出在托盘右键"
+        self._vs_proc: Optional[subprocess.Popen] = None
+        self._stock_search_after = None
+        self._stock_hits: list[dict[str, str]] = []
+        self._stock_watch: list[str] = []
+        self._page_vars: dict[str, Any] = {}
+        self._page_home = None       # StringVar
+        self._page_rows: dict[str, Any] = {}
+        self._tab = "connect"
 
         root = self.root = tk.Tk()
         dpi = root.winfo_fpixels("1i") or 96.0
@@ -213,7 +236,7 @@ class AgentDeckApp:
         root.title(f"{APP_NAME} · 127.0.0.1:{PORT}")
         root.configure(bg=BG)
         root.geometry(f"{self.px(W_BASE)}x{self.px(H_BASE)}")
-        root.minsize(self.px(780), self.px(500))
+        root.minsize(self.px(920), self.px(560))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         # 最小化按钮也藏托盘，别在任务栏留一个软盘图标
         root.bind("<Unmap>", self.on_unmap)
@@ -266,7 +289,7 @@ class AgentDeckApp:
         p = self.px
 
         wrap = tk.Frame(root, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=p(30), pady=p(16))
+        wrap.pack(fill="both", expand=True, padx=p(16), pady=p(12))
 
         # ---- 顶端
         top = tk.Frame(wrap, bg=BG)
@@ -274,134 +297,123 @@ class AgentDeckApp:
         self.dot = tk.Canvas(top, width=p(12), height=p(12), bg=BG, highlightthickness=0, bd=0)
         self.dot.pack(side="left", pady=(p(6), 0))
         self.dot_id = self.dot.create_oval(p(2), p(2), p(11), p(11), fill=DIM, outline="")
-        tk.Label(top, text=APP_NAME, bg=BG, fg=TEXT, font=(F_UI, 17, "bold")).pack(side="left", padx=(p(9), 0))
-        tk.Label(top, text=f"v{VERSION}", bg=BG, fg=DIM, font=(F_UI, 10)).pack(side="right", pady=(p(6), 0))
+        tk.Label(top, text=APP_NAME, bg=BG, fg=TEXT, font=(F_UI, 17, "bold")).pack(
+            side="left", padx=(p(9), 0))
+        tk.Label(top, text=f"v{VERSION}", bg=BG, fg=DIM, font=(F_UI, 10)).pack(
+            side="right", pady=(p(6), 0))
 
-        # ---- 地址卡
-        tk.Label(wrap, text="WEB CONSOLE", bg=BG, fg=DIM, font=(F_UI, 9)).pack(anchor="w", pady=(p(14), p(4)))
+        body = tk.Frame(wrap, bg=BG)
+        body.pack(fill="both", expand=True, pady=(p(10), 0))
 
-        box = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        box.pack(fill="x")
+        # ---- 左：虚拟屏（逻辑 480²，显示随区等比）
+        left = tk.Frame(body, bg=BG, width=p(480))
+        left.pack(side="left", fill="both", expand=False)
+        left.pack_propagate(False)
+        tk.Label(left, text="虚拟屏", bg=BG, fg=DIM, font=(F_UI, 9),
+                 anchor="w").pack(fill="x")
+        self.vs_host = tk.Frame(left, bg=BG)
+        self.vs_host.pack(fill="both", expand=True, pady=(p(4), 0))
+        self.vs_host.bind("<Configure>", self._on_vs_host_resize)
+        self.vs_canvas = tk.Canvas(self.vs_host, bg=CARD, highlightthickness=1,
+                                   highlightbackground=LINE, cursor="hand2")
+        self.vs_canvas.bind("<Button-1>", lambda e: self.open_virtual_screen())
+        self.vs_hint = self.vs_canvas.create_text(
+            0, 0, text="点击打开预览", fill=MUTED, font=(F_UI, 12), justify="center")
+        self._vs_side = 0
+        self.root.after(50, self._layout_vs_square)
+
+        # ---- 右：三 Tab
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="left", fill="both", expand=True, padx=(p(16), 0))
+
+        tabbar = tk.Frame(right, bg=BG)
+        tabbar.pack(fill="x")
+        self._tab_btns: dict[str, Any] = {}
+        for key, label in (("connect", "连接"), ("stocks", "自选"), ("pages", "页面")):
+            b = tk.Button(
+                tabbar, text=label, relief="flat", bd=0, cursor="hand2",
+                font=(F_UI, 11, "bold"), padx=p(16), pady=p(6),
+                command=lambda k=key: self._select_tab(k))
+            b.pack(side="left", padx=(0, p(6)))
+            self._tab_btns[key] = b
+
+        self.tab_host = tk.Frame(right, bg=BG)
+        self.tab_host.pack(fill="both", expand=True, pady=(p(8), 0))
+        self.tab_connect = tk.Frame(self.tab_host, bg=BG)
+        self.tab_stocks = tk.Frame(self.tab_host, bg=BG)
+        self.tab_pages = tk.Frame(self.tab_host, bg=BG)
+        self._build_tab_connect(self.tab_connect)
+        self._build_tab_stocks(self.tab_stocks)
+        self._build_tab_pages(self.tab_pages)
+        self._select_tab("connect")
+
+        self.lb_foot = tk.Label(wrap, text="", bg=BG, fg=DIM, font=(F_UI, 9), anchor="w")
+        self.lb_foot.pack(fill="x", pady=(p(10), 0))
+
+    def _build_tab_connect(self, parent) -> None:
+        tk = self.tk
+        mono = self.mono
+        p = self.px
+
+        tk.Label(parent, text="局域网地址", bg=BG, fg=DIM, font=(F_UI, 9),
+                 anchor="w").pack(fill="x")
+        box = tk.Frame(parent, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        box.pack(fill="x", pady=(p(4), 0))
         self.lb_lan = tk.Label(box, text="connecting…", bg=CARD, fg=TEXT,
-                               font=(mono, 22, "bold"), anchor="w", cursor="hand2")
-        self.lb_lan.pack(fill="x", padx=p(20), pady=(p(12), 0))
+                               font=(mono, 16, "bold"), anchor="w", cursor="hand2")
+        self.lb_lan.pack(fill="x", padx=p(14), pady=(p(10), 0))
         self.lb_lan.bind("<Button-1>", lambda e: self.copy_url(self.lan_url))
-
         row = tk.Frame(box, bg=CARD)
-        row.pack(fill="x", padx=p(20), pady=(p(2), p(10)))
-        self.lb_local = tk.Label(row, text=f"本机  http://127.0.0.1:{PORT}", bg=CARD, fg=MUTED,
-                                 font=(mono, 11), anchor="w", cursor="hand2")
+        row.pack(fill="x", padx=p(14), pady=(p(2), p(10)))
+        self.lb_local = tk.Label(
+            row, text=f"本机  http://127.0.0.1:{PORT}", bg=CARD, fg=MUTED,
+            font=(mono, 10), anchor="w", cursor="hand2")
         self.lb_local.pack(side="left")
         self.lb_local.bind("<Button-1>", lambda e: self.copy_url(self.local_url))
         self.lb_hint = tk.Label(row, text="点地址即复制", bg=CARD, fg=DIM, font=(F_UI, 9))
         self.lb_hint.pack(side="right")
 
-        # ---- 配对码卡
-        tk.Label(wrap, text="PAIR CODE", bg=BG, fg=DIM, font=(F_UI, 9)).pack(anchor="w", pady=(p(14), p(4)))
-        pcard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        pcard.pack(fill="x")
-
+        tk.Label(parent, text="配对码", bg=BG, fg=DIM, font=(F_UI, 9),
+                 anchor="w").pack(fill="x", pady=(p(12), 0))
+        pcard = tk.Frame(parent, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        pcard.pack(fill="x", pady=(p(4), 0))
         pt = tk.Frame(pcard, bg=CARD)
-        pt.pack(fill="x", padx=p(20), pady=(p(10), 0))
+        pt.pack(fill="x", padx=p(14), pady=(p(8), 0))
         tk.Label(pt, text="设备上输这 6 位", bg=CARD, fg=MUTED, font=(F_UI, 10)).pack(side="left")
         self.lb_left = tk.Label(pt, text="", bg=CARD, fg=MUTED, font=(F_UI, 10))
         self.lb_left.pack(side="right")
-
         self.lb_code = tk.Label(pcard, text="— — —", bg=CARD, fg=GREEN,
-                                font=(mono, 36, "bold"), anchor="w")
-        self.lb_code.pack(fill="x", padx=p(20), pady=(0, p(8)))
+                                font=(mono, 32, "bold"), anchor="w")
+        self.lb_code.pack(fill="x", padx=p(14), pady=(0, p(8)))
 
-        # ---- 设备
-        dnote = tk.Frame(wrap, bg=BG)
+        brow = tk.Frame(parent, bg=BG)
+        brow.pack(fill="x", pady=(p(10), 0))
+        self._button(brow, "换配对码", self.do_rotate, primary=True).pack(side="left")
+        self._button(brow, "浏览器打开", self.do_open_browser).pack(side="left", padx=p(8))
+        self._button(brow, "打开虚拟屏", self.open_virtual_screen).pack(side="left")
+
+        dnote = tk.Frame(parent, bg=BG)
         dnote.pack(fill="x", pady=(p(12), p(4)))
-        tk.Label(dnote, text="DEVICES", bg=BG, fg=DIM, font=(F_UI, 9)).pack(side="left")
+        tk.Label(dnote, text="已配对设备", bg=BG, fg=DIM, font=(F_UI, 9)).pack(side="left")
         self.lb_dev_n = tk.Label(dnote, text="", bg=BG, fg=MUTED, font=(F_UI, 9))
         self.lb_dev_n.pack(side="right")
-
-        devcard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        devcard.pack(fill="x")
+        devcard = tk.Frame(parent, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        devcard.pack(fill="both", expand=True)
         self.dev_body = tk.Frame(devcard, bg=CARD)
-        self.dev_body.pack(fill="x", padx=p(20), pady=p(10))
+        self.dev_body.pack(fill="both", expand=True, padx=p(14), pady=p(10))
 
-        # ---- 自选股入口：主窗只留摘要，编辑/搜索/排序放独立窗口（太挤）
-        self._stock_win = None
-        self._stock_search_after = None
-        self._stock_hits: list[dict[str, str]] = []
-        self._stock_watch: list[str] = []
-        tk.Label(wrap, text="STOCKS", bg=BG, fg=DIM, font=(F_UI, 9)).pack(
-            anchor="w", pady=(p(12), p(4)))
-        scard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        scard.pack(fill="x")
-        srow = tk.Frame(scard, bg=CARD)
-        srow.pack(fill="x", padx=p(20), pady=p(12))
-        self.lb_stock_summary = tk.Label(
-            srow, text="自选 0 只 · 顶部指数固定",
-            bg=CARD, fg=TEXT, font=(F_UI, 11), anchor="w")
-        self.lb_stock_summary.pack(side="left", fill="x", expand=True)
-        self._button(srow, "管理自选股", self.open_stocks_window, primary=True).pack(side="right")
-
-        # ---- 按钮
-        brow = tk.Frame(wrap, bg=BG)
-        brow.pack(fill="x", pady=(p(16), 0))
-        self._button(brow, "在浏览器打开", self.do_open_browser, primary=True).pack(side="left")
-        self._button(brow, "独立窗口打开", self.do_open_window).pack(side="left", padx=p(10))
-        self._button(brow, "换配对码", self.do_rotate).pack(side="left")
-        self._button(brow, "管理自选股", self.open_stocks_window).pack(side="left", padx=p(10))
-
-        # ---- 底部
-        self.lb_foot = tk.Label(wrap, text="", bg=BG, fg=DIM, font=(F_UI, 9), anchor="w")
-        self.lb_foot.pack(fill="x", pady=(p(16), 0))
-
-    def _button(self, parent, text, cmd, primary=False):
+    def _build_tab_stocks(self, parent) -> None:
         tk = self.tk
-        p = self.px
-        bg = BLUE if primary else CARD2
-        fg = "#ffffff" if primary else TEXT
-        hover = BLUE_HI if primary else "#242430"
-        b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
-                      activebackground=hover, activeforeground=fg,
-                      font=(F_UI, 10, "bold" if primary else "normal"),
-                      relief="flat", bd=0, padx=p(20), pady=p(9), cursor="hand2",
-                      highlightthickness=0)
-        b.bind("<Enter>", lambda e: b.config(bg=hover))
-        b.bind("<Leave>", lambda e: b.config(bg=bg))
-        return b
-
-    # ------------------------------------------------------------------ 股票（独立窗口）
-    def open_stocks_window(self) -> None:
-        tk = self.tk
-        p = self.px
         mono = self.mono
-        if self._stock_win is not None:
-            try:
-                if self._stock_win.winfo_exists():
-                    self._stock_win.deiconify()
-                    self._stock_win.lift()
-                    self._stock_win.focus_force()
-                    self._refresh_stock_window()
-                    return
-            except Exception:
-                self._stock_win = None
-
-        win = self._stock_win = tk.Toplevel(self.root)
-        win.title(f"{APP_NAME} · 自选股")
-        win.configure(bg=BG)
-        win.geometry(f"{self.px(720)}x{self.px(640)}")
-        win.minsize(self.px(560), self.px(480))
-        win.transient(self.root)
-        win.protocol("WM_DELETE_WINDOW", self._close_stocks_window)
-
-        wrap = tk.Frame(win, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=p(20), pady=p(16))
+        p = self.px
 
         self.lb_stock_ix = tk.Label(
-            wrap, text="顶部指数（固定）上证 · 深成",
+            parent, text="顶部指数（固定）上证 · 深成",
             bg=BG, fg=MUTED, font=(F_UI, 10), anchor="w")
-        self.lb_stock_ix.pack(fill="x", pady=(0, p(8)))
+        self.lb_stock_ix.pack(fill="x")
 
-        # 左：自选列表 + 排序；右：搜索候选
-        body = tk.Frame(wrap, bg=BG)
-        body.pack(fill="both", expand=True)
+        body = tk.Frame(parent, bg=BG)
+        body.pack(fill="both", expand=True, pady=(p(6), 0))
 
         left = tk.Frame(body, bg=BG)
         left.pack(side="left", fill="both", expand=True)
@@ -412,12 +424,11 @@ class AgentDeckApp:
         self.stock_list = tk.Listbox(
             list_row, bg=CARD2, fg=TEXT, selectbackground=BLUE,
             selectforeground="#ffffff", highlightthickness=0, relief="flat",
-            font=(mono, 12), activestyle="none", exportselection=False)
+            font=(mono, 11), activestyle="none", exportselection=False)
         self.stock_list.pack(side="left", fill="both", expand=True)
         sb = tk.Scrollbar(list_row, command=self.stock_list.yview)
         sb.pack(side="left", fill="y")
         self.stock_list.config(yscrollcommand=sb.set)
-
         sort_col = tk.Frame(list_row, bg=BG)
         sort_col.pack(side="left", fill="y", padx=(p(8), 0))
         self._button(sort_col, "上移", self.do_stock_move_up).pack(fill="x", pady=(0, p(6)))
@@ -425,50 +436,133 @@ class AgentDeckApp:
         self._button(sort_col, "删除", self.do_stock_remove).pack(fill="x")
 
         right = tk.Frame(body, bg=BG)
-        right.pack(side="left", fill="both", expand=True, padx=(p(16), 0))
+        right.pack(side="left", fill="both", expand=True, padx=(p(12), 0))
         tk.Label(right, text="搜索添加", bg=BG, fg=DIM, font=(F_UI, 9),
                  anchor="w").pack(fill="x")
         srow = tk.Frame(right, bg=BG)
         srow.pack(fill="x", pady=(p(4), p(6)))
         self.ent_stock = tk.Entry(
             srow, bg=CARD2, fg=TEXT, insertbackground=TEXT,
-            relief="flat", font=(mono, 12))
-        self.ent_stock.pack(side="left", ipady=p(6), fill="x", expand=True, padx=(0, p(8)))
+            relief="flat", font=(mono, 11))
+        self.ent_stock.pack(side="left", ipady=p(5), fill="x", expand=True, padx=(0, p(8)))
         self.ent_stock.bind("<KeyRelease>", self._on_stock_query)
         self.ent_stock.bind("<Return>", lambda e: self.do_stock_add())
         self._button(srow, "添加", self.do_stock_add, primary=True).pack(side="left")
-
         self.stock_hits = tk.Listbox(
             right, bg=CARD2, fg=TEXT, selectbackground=BLUE,
             selectforeground="#ffffff", highlightthickness=0, relief="flat",
-            font=(mono, 11), activestyle="none", exportselection=False)
+            font=(mono, 10), activestyle="none", exportselection=False)
         self.stock_hits.pack(fill="both", expand=True)
         self.stock_hits.bind("<Double-Button-1>", lambda e: self.do_stock_add_hit())
         self.stock_hits.bind("<Return>", lambda e: self.do_stock_add_hit())
 
         self.lb_stock_msg = tk.Label(
-            wrap, text="输入代码或名称搜索；上移/下移改屏上顺序",
+            parent, text="输入代码或名称搜索；上移/下移改屏上顺序",
             bg=BG, fg=DIM, font=(F_UI, 9), anchor="w")
-        self.lb_stock_msg.pack(fill="x", pady=(p(10), 0))
+        self.lb_stock_msg.pack(fill="x", pady=(p(8), 0))
+        # 主窗摘要已去掉；保留属性以免旧刷新路径 AttributeError
+        self.lb_stock_summary = self.lb_stock_msg
 
-        self._refresh_stock_window()
+    def _build_tab_pages(self, parent) -> None:
+        tk = self.tk
+        p = self.px
+        tk.Label(
+            parent,
+            text="勾选显示、上移/下移排序、点「首页」；SETTINGS 钉在末尾不可关",
+            bg=BG, fg=MUTED, font=(F_UI, 9), anchor="w", wraplength=p(480),
+            justify="left").pack(fill="x")
+
+        self.pages_list = tk.Frame(parent, bg=BG)
+        self.pages_list.pack(fill="both", expand=True, pady=(p(8), 0))
+        self._page_home = tk.StringVar(value=pages.DEFAULT_HOME)
+        self._page_order: list[str] = list(pages.DEFAULT_PAGES)
+        self._rebuild_page_rows()
+
+        # SETTINGS 钉尾
+        pin = tk.Frame(parent, bg=CARD2, highlightbackground=LINE, highlightthickness=1)
+        pin.pack(fill="x", pady=(p(8), 0))
+        tk.Label(pin, text="  SETTINGS · 设置（设备能力，始终显示）",
+                 bg=CARD2, fg=DIM, font=(F_UI, 10), anchor="w").pack(
+                     fill="x", padx=p(8), pady=p(8))
+
+        brow = tk.Frame(parent, bg=BG)
+        brow.pack(fill="x", pady=(p(10), 0))
+        self._button(brow, "保存版式", self.do_pages_save, primary=True).pack(side="left")
+        self._button(brow, "恢复默认", self.do_pages_reset).pack(side="left", padx=p(8))
+        self.lb_pages_msg = tk.Label(brow, text="", bg=BG, fg=DIM, font=(F_UI, 9))
+        self.lb_pages_msg.pack(side="left", padx=p(10))
+        self._load_pages_editor()
+
+    def _select_tab(self, key: str) -> None:
+        self._tab = key
+        for k, fr in (("connect", self.tab_connect),
+                      ("stocks", self.tab_stocks),
+                      ("pages", self.tab_pages)):
+            if k == key:
+                fr.pack(fill="both", expand=True)
+            else:
+                fr.pack_forget()
+        for k, b in self._tab_btns.items():
+            on = k == key
+            b.config(bg=BLUE if on else CARD2, fg="#ffffff" if on else TEXT,
+                     activebackground=BLUE_HI if on else "#242430")
+
+    def _on_vs_host_resize(self, _event=None) -> None:
+        self._layout_vs_square()
+
+    def _layout_vs_square(self) -> None:
+        host = self.vs_host
         try:
-            self.ent_stock.focus_set()
+            w = max(host.winfo_width(), 1)
+            h = max(host.winfo_height(), 1)
         except Exception:
-            pass
+            return
+        side = max(self.px(160), min(w, h) - self.px(8))
+        if abs(side - self._vs_side) < 2:
+            return
+        self._vs_side = side
+        self.vs_canvas.place(relx=0.5, rely=0.5, anchor="center", width=side, height=side)
+        self.vs_canvas.coords(self.vs_hint, side / 2, side / 2)
+        alive = self._vs_proc is not None and self._vs_proc.poll() is None
+        self.vs_canvas.itemconfig(
+            self.vs_hint,
+            text="预览已打开\n点击重新打开" if alive else "点击打开\n480×480 预览")
 
-    def _close_stocks_window(self) -> None:
-        win = self._stock_win
-        self._stock_win = None
-        if win is not None:
-            try:
-                win.destroy()
-            except Exception:
-                pass
+    def open_virtual_screen(self) -> None:
+        # Edge --app：本机 WebView2 白屏过，产品路径靠它；退出后点左区可再开。
+        url = self.local_url
+        size = f"{max(480, self._vs_side + 40)},{max(520, self._vs_side + 80)}"
+        proc = open_edge_app(url, size=size)
+        if proc is None:
+            webbrowser.open(url)
+            self.vs_canvas.itemconfig(self.vs_hint, text="已用浏览器打开")
+            return
+        self._vs_proc = proc
+        self._layout_vs_square()
+
+    def _button(self, parent, text, cmd, primary=False):
+        tk = self.tk
+        p = self.px
+        bg = BLUE if primary else CARD2
+        fg = "#ffffff" if primary else TEXT
+        hover = BLUE_HI if primary else "#242430"
+        b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
+                      activebackground=hover, activeforeground=fg,
+                      font=(F_UI, 10, "bold" if primary else "normal"),
+                      relief="flat", bd=0, padx=p(16), pady=p(8), cursor="hand2",
+                      highlightthickness=0)
+        b.bind("<Enter>", lambda e: b.config(bg=hover))
+        b.bind("<Leave>", lambda e: b.config(bg=bg))
+        return b
+
+    def open_stocks_window(self) -> None:
+        # 兼容旧入口：自选已迁入主窗 Tab
+        self._select_tab("stocks")
+        self._refresh_stock_window()
 
     def _stock_win_alive(self) -> bool:
         try:
-            return self._stock_win is not None and bool(self._stock_win.winfo_exists())
+            return bool(self.stock_list.winfo_exists())
         except Exception:
             return False
 
@@ -646,25 +740,16 @@ class AgentDeckApp:
         watch = list(cfg.get("watch") or [])
         ix = cfg.get("indices") or ["sh000001", "sz399001"]
         self._stock_watch = watch
-        n = len(watch)
-        summary = f"自选 {n} 只"
-        if n:
-            summary += " · " + "、".join(watch[:3])
-            if n > 3:
-                summary += "…"
-        summary += " · 顶部指数固定"
-        try:
-            self.lb_stock_summary.config(text=summary)
-        except Exception:
-            pass
-
         if not self._stock_win_alive():
             return
         if len(ix) >= 2:
             label = f"顶部指数（固定）上证 {ix[0]} · 深成 {ix[1]}"
         else:
             label = "顶部指数（固定）—"
-        self.lb_stock_ix.config(text=label)
+        try:
+            self.lb_stock_ix.config(text=label)
+        except Exception:
+            pass
         qw = []
         if isinstance(quote, dict):
             qw = quote.get("w") or []
@@ -672,6 +757,112 @@ class AgentDeckApp:
         self.stock_list.delete(0, "end")
         for line in lines:
             self.stock_list.insert("end", line)
+
+    # ------------------------------------------------------------------ 页面版式
+    def _load_pages_editor(self) -> None:
+        cfg = http_json("/pages", timeout=1.5)
+        if not cfg or not isinstance(cfg.get("config"), dict):
+            cfg = {"config": pages.load()}
+        data = cfg["config"]
+        order = [p for p in (data.get("pages") or []) if p in pages.APP_PAGES]
+        if not order:
+            order = list(pages.DEFAULT_PAGES)
+        self._page_order = order
+        home = data.get("home") or pages.DEFAULT_HOME
+        if home not in order:
+            home = order[0]
+        self._page_home.set(home)
+        self._rebuild_page_rows()
+
+    def _rebuild_page_rows(self) -> None:
+        tk = self.tk
+        p = self.px
+        for w in self.pages_list.winfo_children():
+            w.destroy()
+        self._page_vars = {}
+        self._page_rows = {}
+        enabled = set(self._page_order)
+        # 先按当前顺序画已启用的，再画未启用的（勾上会进末尾前）
+        rest = [pid for pid in pages.APP_PAGES if pid not in enabled]
+        draw = list(self._page_order) + rest
+        for pid in draw:
+            row = tk.Frame(self.pages_list, bg=CARD,
+                           highlightbackground=LINE, highlightthickness=1)
+            row.pack(fill="x", pady=p(2))
+            self._page_rows[pid] = row
+            var = tk.BooleanVar(value=pid in enabled)
+            self._page_vars[pid] = var
+            cb = tk.Checkbutton(
+                row, variable=var, bg=CARD, fg=TEXT, activebackground=CARD,
+                activeforeground=TEXT, selectcolor=CARD2,
+                highlightthickness=0, command=lambda i=pid: self._on_page_toggle(i))
+            cb.pack(side="left", padx=(p(6), 0))
+            tk.Label(row, text=PAGE_LABELS.get(pid, pid), bg=CARD, fg=TEXT,
+                     font=(F_UI, 11), width=6, anchor="w").pack(side="left")
+            rb = tk.Radiobutton(
+                row, text="首页", variable=self._page_home, value=pid,
+                bg=CARD, fg=MUTED, activebackground=CARD, activeforeground=TEXT,
+                selectcolor=CARD2, highlightthickness=0, font=(F_UI, 9))
+            rb.pack(side="left", padx=p(8))
+            self._button(row, "↑", lambda i=pid: self._page_move(i, -1)).pack(
+                side="right", padx=(0, p(4)))
+            self._button(row, "↓", lambda i=pid: self._page_move(i, 1)).pack(
+                side="right", padx=(0, p(4)))
+
+    def _on_page_toggle(self, pid: str) -> None:
+        on = bool(self._page_vars[pid].get())
+        if on:
+            if pid not in self._page_order:
+                self._page_order.append(pid)
+        else:
+            if pid in self._page_order:
+                self._page_order = [x for x in self._page_order if x != pid]
+            if not self._page_order:
+                # 至少留一页：把刚关的加回去
+                self._page_order = [pid]
+                self._page_vars[pid].set(True)
+                self.lb_pages_msg.config(text="至少保留一页", fg=AMBER)
+                return
+            if self._page_home.get() == pid:
+                self._page_home.set(self._page_order[0])
+        self._rebuild_page_rows()
+
+    def _page_move(self, pid: str, delta: int) -> None:
+        if pid not in self._page_order:
+            self.lb_pages_msg.config(text="先勾选再调序", fg=AMBER)
+            return
+        i = self._page_order.index(pid)
+        j = i + delta
+        if j < 0 or j >= len(self._page_order):
+            return
+        self._page_order[i], self._page_order[j] = self._page_order[j], self._page_order[i]
+        self._rebuild_page_rows()
+
+    def do_pages_save(self) -> None:
+        order = [pid for pid in self._page_order if self._page_vars.get(pid) and
+                 self._page_vars[pid].get()]
+        if not order:
+            self.lb_pages_msg.config(text="至少保留一页", fg=AMBER)
+            return
+        home = self._page_home.get()
+        if home not in order:
+            home = order[0]
+        res = http_post("/pages", {"pages": order, "home": home}, timeout=2.0)
+        if not res or not res.get("ok"):
+            msg = (res or {}).get("msg") if isinstance(res, dict) else None
+            self.lb_pages_msg.config(text=msg or "保存失败", fg=RED)
+            return
+        cfg = res.get("config") or {}
+        self._page_order = list(cfg.get("pages") or order)
+        self._page_home.set(cfg.get("home") or home)
+        self._rebuild_page_rows()
+        self.lb_pages_msg.config(text="已保存 · 下一帧推到设备", fg=GREEN)
+
+    def do_pages_reset(self) -> None:
+        self._page_order = list(pages.DEFAULT_PAGES)
+        self._page_home.set(pages.DEFAULT_HOME)
+        self._rebuild_page_rows()
+        self.lb_pages_msg.config(text="已恢复默认（未保存）", fg=MUTED)
 
     # ------------------------------------------------------------------ 动作
     def copy_url(self, url: str) -> None:
@@ -687,8 +878,7 @@ class AgentDeckApp:
         webbrowser.open(self.local_url)
 
     def do_open_window(self) -> None:
-        if not open_edge_app(self.local_url):
-            webbrowser.open(self.local_url)
+        self.open_virtual_screen()
 
     def do_rotate(self) -> None:
         if self._rot_busy:
@@ -830,7 +1020,7 @@ class AgentDeckApp:
                      bg=CARD, fg=DIM, font=(F_UI, 10), anchor="w").pack(fill="x")
             return
 
-        for d in devs[:3]:
+        for d in devs[:6]:
             row = tk.Frame(self.dev_body, bg=CARD)
             row.pack(fill="x", pady=p(2))
             on = bool(d.get("online"))
@@ -838,19 +1028,34 @@ class AgentDeckApp:
             dot.pack(side="left", pady=(p(5), 0))
             dot.create_oval(p(1), p(1), p(9), p(9), fill=GREEN if on else DIM, outline="")
 
-            tk.Label(row, text=(d.get("name") or "device")[:22], bg=CARD, fg=TEXT,
+            tk.Label(row, text=(d.get("name") or "device")[:18], bg=CARD, fg=TEXT,
                      font=(F_UI, 10), anchor="w").pack(side="left", padx=(p(8), 0))
+
+            did = str(d.get("id") or "")
+            if did:
+                self._button(
+                    row, "解除",
+                    lambda i=did: self.do_revoke_device(i)).pack(side="right", padx=(p(6), 0))
 
             host = d.get("host") or "?"
             port = d.get("port")
             tk.Label(row, text=f"{host}:{port}" if port else str(host), bg=CARD, fg=MUTED,
-                     font=(mono, 10)).pack(side="right")
+                     font=(mono, 9)).pack(side="right")
             tk.Label(row, text="online" if on else "offline", bg=CARD,
-                     fg=GREEN if on else DIM, font=(F_UI, 9)).pack(side="right", padx=(0, p(12)))
+                     fg=GREEN if on else DIM, font=(F_UI, 9)).pack(side="right", padx=(0, p(8)))
 
-        if len(devs) > 3:
-            tk.Label(self.dev_body, text=f"还有 {len(devs) - 3} 台（网页 Devices 页看全）",
+        if len(devs) > 6:
+            tk.Label(self.dev_body, text=f"还有 {len(devs) - 6} 台",
                      bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w").pack(fill="x", pady=(p(4), 0))
+
+    def do_revoke_device(self, did: str) -> None:
+        res = http_post("/devices/revoke", {"id": did}, timeout=3.0)
+        if not res or not res.get("ok"):
+            self.lb_hint.config(text="解除失败", fg=RED)
+            return
+        notice = res.get("notice") or "已解除配对"
+        self.lb_hint.config(text=str(notice), fg=GREEN)
+        self.refresh_once()
 
 
 # ---------------------------------------------------------------------------

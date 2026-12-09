@@ -21,44 +21,44 @@
 
 **Files:** create `bridge/pages.py`, `bridge/test_pages.py`
 
-- [ ] load/save/validate；默认 water…devices + home=quota
-- [ ] 空列表拒绝；home 不在 pages 时改 pages[0]
-- [ ] unittest 通过后 commit
+- [x] load/save/validate；默认 water…devices + home=quota
+- [x] 空列表拒绝；home 不在 pages 时改 pages[0]
+- [x] unittest 通过后 commit
 
 ### Task 2: wire 推送 `pg`/`ph`
 
 **Files:** `bridge/agentdeck_bridge.py`
 
-- [ ] `wire()` / 虚拟屏 state 带上 pages 配置
-- [ ] commit
+- [x] `wire()` / 虚拟屏 state 带上 pages 配置
+- [x] commit
 
 ### Task 3: 固件解析并重映射页序
 
 **Files:** `firmware/include/model.h`, `firmware/src/proto.cpp`, `firmware/src/ui.cpp`, NVS in net or ui
 
-- [ ] 解析 `pg`/`ph`；可见序列 = pages + SETTINGS
-- [ ] ui_go / dots / 喝水跳转按可见性回退
-- [ ] NVS 缓存；build + flash 验证
-- [ ] commit
+- [x] 解析 `pg`/`ph`；可见序列 = pages + SETTINGS
+- [x] ui_go / dots / 喝水跳转按可见性回退
+- [x] NVS 缓存；build + flash 验证
+- [x] commit
 
 ### Task 4: 应用壳 B2 + 三 Tab
 
 **Files:** `bridge/app.py`（大改）
 
-- [ ] 左虚拟屏（Edge --app + 缩放占位）、右 连接/自选/页面
-- [ ] 自选迁入 Tab；页面 Tab = P1 勾选/上下移/home
-- [ ] commit
+- [x] 左虚拟屏（Edge --app + 缩放占位）、右 连接/自选/页面
+- [x] 自选迁入 Tab；页面 Tab = P1 勾选/上下移/home
+- [x] commit
 
 ### Task 5: virtual_screen 同构页序
 
 **Files:** `bridge/virtual_screen.html`
 
-- [ ] 按 `st.pg`/`ph` 画 dots 与翻页
-- [ ] commit
+- [x] 按 `st.pg`/`ph` 画 dots 与翻页
+- [x] commit
 
 ### Task 6: SETTINGS 去掉应用参数主编辑（若仍有）
 
 **Files:** `firmware/src/ui.cpp`, app 侧间隔编辑
 
-- [ ] 设备 SETTINGS 只留设备能力；间隔若需改放应用
-- [ ] commit
+- [x] 设备 SETTINGS 只留设备能力；间隔若需改放应用
+- [x] commit

@@ -181,8 +181,54 @@ let st = { agg:'off', total:0, needs:0, sessions:[], connected:false, quota:{ it
 let lastOk = 0;      // 上一次成功拿到 /state 的时刻：胶囊的 在线/卡住/掉线 只看它
 let t0 = performance.now();
 
-// 设备形态：未配对时只有配对页；配对后左右滑动四页
-// 0 QUOTA / 1 TASKS / 2 DEVICES / 3 SETTINGS
+// 设备形态：未配对时只有配对页；配对后左右滑可见序列（pages + SETTINGS 钉尾）
+// ui.page = 可见序列下标；内容 id 用 pageIdAt()，跟固件 UI_V_* 重映射同构。
+const PAGE_IDS = ['water','stocks','quota','tasks','stats','devices','settings'];
+const PAGE_NAME_MAP = {
+  water:'Water', stocks:'Stocks', quota:'Quota', tasks:'Tasks',
+  stats:'Stats', devices:'Devices', settings:'Settings',
+};
+let layout = {
+  pages: ['water','stocks','quota','tasks','stats','devices'],
+  home: 'quota',
+};
+function visList() {
+  const pages = (layout.pages || []).filter(p => PAGE_IDS.includes(p) && p !== 'settings');
+  const base = pages.length ? pages : PAGE_IDS.slice(0, 6);
+  return base.concat(['settings']);
+}
+function visCount() { return visList().length; }
+function visIndex(id) {
+  const i = visList().indexOf(id);
+  return i < 0 ? 0 : i;
+}
+function pageIdAt(seq) {
+  const v = visList();
+  if (!v.length) return 'quota';
+  return v[Math.max(0, Math.min(v.length - 1, seq | 0))];
+}
+function applyLayout(cfg) {
+  if (!cfg || !Array.isArray(cfg.pages) || !cfg.pages.length) return;
+  const pages = [];
+  const seen = new Set();
+  for (const raw of cfg.pages) {
+    const p = String(raw || '').toLowerCase();
+    if (!PAGE_IDS.includes(p) || p === 'settings' || seen.has(p)) continue;
+    seen.add(p);
+    pages.push(p);
+  }
+  if (!pages.length) return;
+  let home = String(cfg.home || '').toLowerCase();
+  if (!seen.has(home)) home = pages[0];
+  const same = pages.length === layout.pages.length
+    && pages.every((p, i) => p === layout.pages[i])
+    && home === layout.home;
+  layout = { pages, home };
+  if (!same) ui.page = visIndex(home);
+  else ui.page = Math.max(0, Math.min(visCount() - 1, ui.page));
+}
+function dotsFor(id) { dots(visCount(), visIndex(id)); }
+
 let ui = {
   page: 0, paired: true,
   // 配对：设备是申请方。scan 找电脑，key 输电脑上显示的 6 位码。
@@ -215,7 +261,11 @@ let battPct = 78, battChg = false;
     ui.code = '757';
     presetPair = true;
   }
-  if (q.get('page') !== null) ui.page = Math.max(0, Math.min(6, parseInt(q.get('page'), 10) || 0));
+  if (q.get('page') !== null) {
+    // ?page= 仍按内容列号（0 Water … 6 Settings），再映射到当前可见序列下标。
+    const raw = Math.max(0, Math.min(6, parseInt(q.get('page'), 10) || 0));
+    ui.page = visIndex(PAGE_IDS[raw]);
+  }
   // ?shot=1 只留屏（配合无头浏览器截 480×480，见 docs/screens/）
   if (q.get('shot') === '1') document.documentElement.classList.add('shot');
   if (q.get('batt') !== null) {
@@ -472,7 +522,9 @@ function pairTap(e) {
     } else if (k === 'OK') {
       if (ui.code.length !== 6) { ui.pairMsg = 'need 6 digits'; return; }
       ui.pairMsg = 'pairing...';
-      setTimeout(() => { ui.paired = true; ui.page = 2; ui.pairMsg = ''; syncUiPanel(); }, 900);
+      setTimeout(() => {
+        ui.paired = true; ui.page = visIndex(layout.home); ui.pairMsg = ''; syncUiPanel();
+      }, 900);
     } else if (ui.code.length < 6) {
       ui.code += k; ui.pairMsg = '';
     }
@@ -531,10 +583,9 @@ function quotaColor(p) {
 
 function qDot(x, y, r, col) { g.fillStyle = col; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); }
 
-function qNav(idx) {
-  // 跟固件 mk_dots 一样：7 页居中，间距 13
-  for (let i = 0; i < 7; i++) qDot(240 + (i - 3) * 13, 451, 3.5,
-                                  i === idx ? 'rgba(255,255,255,.9)' : 'rgba(255,255,255,.16)');
+function qNav(id) {
+  // 跟固件 mk_dots 一样：可见序列居中，间距 13
+  dotsFor(typeof id === 'string' ? id : 'quota');
 }
 
 // 真品牌图标（本机安装目录抠的，见 firmware/tools/gen_brand_icons.py）。
@@ -697,7 +748,7 @@ function drawStocks() {
       stxt(price, QR - cw - NUM_GAP, y + 36, 24, col, 'right', 600);
     });
   }
-  dots(7, 1);
+  dotsFor('stocks');
 }
 
 // ---- 页 0 · WATER：喝水提醒就是这一页 ----
@@ -752,7 +803,7 @@ function drawWater() {
   stxt(hint, 240, 340, 16, '#F5F5F5', 'center');
   g.textBaseline = 'alphabetic';
 
-  dots(7, 0);
+  dotsFor('water');
 }
 
 function drawQuota() {
@@ -767,7 +818,7 @@ function drawQuota() {
     items.slice(0, 3).forEach((q, i) => qRow(q, 34 + i * 106));
   }
 
-  qNav(2);
+  qNav('quota');
 }
 
 // ---- 已配对：左右滑动的七页 ----
@@ -796,7 +847,7 @@ function drawStats() {
     stxt(c[1], x + 16, y + 78, 28, '#F5F5F5', 'left', 600);
     stxt(c[2], x + 16, y + 128, 14, '#9CA3AF');
   });
-  dots(7, 4);
+  dotsFor('stats');
 }
 
 const ROWS = [
@@ -817,7 +868,7 @@ function drawDevices() {
     stxt(r[0], 50, y + 29, 14, '#9CA3AF');
     stxt(sEll(r[1](), 240, 14), 430, y + 29, 14, '#F5F5F5', 'right');
   });
-  dots(7, 5);
+  dotsFor('devices');
 }
 
 function drawSettings() {
@@ -829,9 +880,9 @@ function drawSettings() {
   g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 70, 396 * ui.bright / 255, 6, 3); g.fill();
   g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 73, 7, 0, 7); g.fill();
 
-  // 喝水提醒：整行可点，30 / 45 / 60 / off 循环（设备上没有下拉框）
+  // 间隔只读：编辑在桌面应用，设备 SETTINGS 不再循环切换（避免双入口）
   stxt('Water', 42, 98, 14, '#9CA3AF');
-  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 98, 14, '#F5F5F5', 'right');
+  stxt(water.every ? 'every ' + water.every + ' min' : 'off', 438, 98, 14, '#9CA3AF', 'right');
 
   [['Forget WiFi', 42], ['Reboot', 248]].forEach(([label, x]) => {
     g.strokeStyle = '#4B5563'; g.lineWidth = 1;
@@ -850,7 +901,7 @@ function drawSettings() {
   stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 62, 284, 12, '#9CA3AF');
   stxt('bridge :8788   device :80', 62, 304, 12, '#9CA3AF');
 
-  dots(7, 6);
+  dotsFor('settings');
 }
 
 // ---- 详情页：点开一条会话 ----
@@ -914,7 +965,7 @@ function drawTasks() {
   // 右上角不写 "N NEEDS YOU"：行内状态词已经是 NEEDS YOU。
   if ((st.sessions || []).length >= 1) drawList();
   else drawSingle();
-  dots(7, 3);
+  dotsFor('tasks');
 }
 
 // ---- 离线时钟页 ----
@@ -999,13 +1050,14 @@ function draw() {
     drawClock();
   } else {
     drawHead();                       // no-op：顶栏已去掉
-    if (ui.page === 0)      drawWater();
-    else if (ui.page === 1) drawStocks();
-    else if (ui.page === 2) drawQuota();
-    else if (ui.page === 3) drawTasks();
-    else if (ui.page === 4) drawStats();
-    else if (ui.page === 5) drawDevices();
-    else                    drawSettings();
+    const pid = pageIdAt(ui.page);
+    if (pid === 'water')        drawWater();
+    else if (pid === 'stocks')  drawStocks();
+    else if (pid === 'quota')   drawQuota();
+    else if (pid === 'tasks')   drawTasks();
+    else if (pid === 'stats')   drawStats();
+    else if (pid === 'devices') drawDevices();
+    else                        drawSettings();
 
     // 详情页盖在最上层：和固件一样，它是一整屏遮罩，不是第五个滑动页
     if (detail) {
@@ -1031,7 +1083,10 @@ const SHOW_CLOCK = new URLSearchParams(location.search).get('clock') === '1';
 // ?water=1：直接看最左边那页；?water=1&open=1 看"到点了"的高亮态；
 // ?cups=1 顺便看不带复数的写法
 const SHOW_WATER = new URLSearchParams(location.search).get('water') === '1';
-if (SHOW_WATER) { ui.page = 0; water.open = new URLSearchParams(location.search).get('open') === '1'; }
+if (SHOW_WATER) {
+  ui.page = visIndex('water');
+  water.open = new URLSearchParams(location.search).get('open') === '1';
+}
 const WATER_CUPS = parseInt(new URLSearchParams(location.search).get('cups'), 10);
 if (WATER_CUPS >= 0) water.cups = WATER_CUPS;
 const DEMO_SESSION = {
@@ -1124,7 +1179,7 @@ cv.addEventListener('pointerdown', e => {
   // 再也不发；固件里改成 PRESSING 自己算，这里跟着对齐 700ms / 18px。
   holdTimer = setTimeout(() => {
     if (dragX === null || !ui.paired || detail) return;
-    if (ui.page === 0) { waterReset(); dragX = null; }
+    if (pageIdAt(ui.page) === 'water') { waterReset(); dragX = null; }
   }, 700);
 });
 cv.addEventListener('pointermove', e => {
@@ -1148,20 +1203,16 @@ cv.addEventListener('pointerup', e => {
   if (Math.abs(dx) < 40) {
     // 详情页开着：点哪儿都是"关掉"（固件也是这么做的，整屏都是关闭按钮）
     if (detail) { detail = null; return; }
-    if (ui.page === 0) {                        // 喝水页：整页都是"记一杯"
+    const pid = pageIdAt(ui.page);
+    if (pid === 'water') {                      // 喝水页：整页都是"记一杯"
       if (water.resetAt && Date.now() - water.resetAt < 500) return;
       water.cups++; water.open = false; return;
     }
-    if (ui.page === 6) {                        // 设置页：点 Water 那行换节奏
-      const p = canvasPoint480(e);
-      if (p.y >= 80 && p.y <= 110) {
-        const seq = [30, 45, 60, 0];
-        let k = seq.indexOf(water.every); if (k < 0) k = 1;
-        water.every = seq[(k + 1) % 4];
-      }
+    if (pid === 'settings') {
+      // Water 行只读；间隔改在桌面应用
       return;
     }
-    if (ui.page !== 3) return;
+    if (pid !== 'tasks') return;
     const p = canvasPoint480(e);
     const rows = (st.sessions || []).slice(0, 4);
     if (rows.length > 1) {
@@ -1173,11 +1224,13 @@ cv.addEventListener('pointerup', e => {
   }
 
   if (detail) { detail = null; return; }
-  ui.page = Math.max(0, Math.min(6, ui.page + (dx < 0 ? 1 : -1)));
+  const n = visCount();
+  ui.page = Math.max(0, Math.min(n - 1, ui.page + (dx < 0 ? 1 : -1)));
 });
 addEventListener('keydown', e => {
   if (!ui.paired) return;
-  if (e.key === 'ArrowRight') ui.page = Math.min(6, ui.page + 1);
+  const n = visCount();
+  if (e.key === 'ArrowRight') ui.page = Math.min(n - 1, ui.page + 1);
   if (e.key === 'ArrowLeft')  ui.page = Math.max(0, ui.page - 1);
 });
 
@@ -1193,6 +1246,7 @@ async function pollState() {
   if (FAKE) { st = JSON.parse(JSON.stringify(FAKE_STATE)); lastOk = Date.now(); }
   if (DEMO_QUOTA) st.quota = DEMO_QUOTA;
   if (ONE) { st.sessions = [DEMO_SESSION]; st.total = 1; st.needs = 0; st.agg = 'work'; }
+  if (st.pages) applyLayout(st.pages);
   // ?detail=1：走查详情页用（真机要手指点一下，预览没法真去点）。只自动开一次，
   // 否则点掉之后轮询又把它弹回来。
   if (SHOW_DETAIL && !detailAuto) { detail = (st.sessions || [])[0] || null; detailAuto = true; }
@@ -1309,24 +1363,26 @@ async function pollDevices() {  try {
   } catch (e) {}
 }
 
-/* ---------- 设备形态演示：配对页 / 三页滑动 ---------- */
-const PAGE_NAME = ['Water', 'Stocks', 'Quota', 'Tasks', 'Stats', 'Devices', 'Settings'];
-
+/* ---------- 设备形态演示：配对页 / 可见序列滑动 ---------- */
 function syncUiPanel() {
-  document.getElementById('v-page').textContent = ui.paired ? PAGE_NAME[ui.page] : 'Pair';
+  const id = ui.paired ? pageIdAt(ui.page) : null;
+  document.getElementById('v-page').textContent = id ? (PAGE_NAME_MAP[id] || id) : 'Pair';
   document.getElementById('v-paired').textContent = ui.paired ? '已配对' : '未配对';
   document.getElementById('v-toggle').textContent = ui.paired ? '模拟未配对' : '模拟已配对';
 }
 
 document.getElementById('v-toggle').onclick = () => {
   ui.paired = !ui.paired;
-  if (!ui.paired) { ui.page = 2; ui.pairMode = 'scan'; ui.code = ''; ui.pairMsg = ''; fakeScan(); }
+  if (!ui.paired) {
+    ui.page = visIndex(layout.home);
+    ui.pairMode = 'scan'; ui.code = ''; ui.pairMsg = ''; fakeScan();
+  }
   syncUiPanel();
 };
 
 document.getElementById('v-next').onclick = () => {
   if (!ui.paired) return;
-  ui.page = (ui.page + 1) % 7;
+  ui.page = (ui.page + 1) % visCount();
   syncUiPanel();
 };
 
