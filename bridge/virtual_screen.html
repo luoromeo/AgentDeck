@@ -658,23 +658,23 @@ function skFmtPct(pct) {
   return s;
 }
 function drawStocks() {
-  // 对齐固件：指数收矮；自选名20/价30，%贴价后
+  // 对齐固件：指数价30；自选上行名/码，下行价48+%贴后
   const sk = (st && st.sk) || {};
   const ix = sk.ix || [];
   const watch = sk.w || [];
   const colW = QW / 2;
-  const IX_H = 70, LIST_Y = 78, ROW_H = 72, PRICE_X = QX + 200;
+  const IX_H = 88, LIST_Y = 96, ROW_H = 92;
   for (let i = 0; i < 2; i++) {
     const r = ix[i] || {};
     const x = QX + i * colW;
-    stxt(r.n || r.c || '—', x, 28, 14, '#6B7280');
+    stxt(r.n || r.c || '—', x, 30, 16, '#6B7280');
     const col = skPctCol(r.pct);
     const price = skFmtPrice(r.p);
-    stxt(price, x, 58, 20, col, 'left', 600);
-    font(20, 600);
-    stxt(skFmtPct(r.pct), x + g.measureText(price).width + 8, 58, 14, col, 'left');
+    stxt(price, x, 70, 30, col, 'left', 600);
+    font(30, 600);
+    stxt(skFmtPct(r.pct), x + g.measureText(price).width + 8, 74, 16, col, 'left');
   }
-  if (sk.stale) stxt('延时', QR - 8, 28, 12, '#F59E0B', 'right');
+  if (sk.stale) stxt('延时', QR - 8, 30, 14, '#F59E0B', 'right');
   g.fillStyle = 'rgba(255,255,255,.06)';
   g.fillRect(QX, IX_H, QW, 1);
 
@@ -684,13 +684,13 @@ function drawStocks() {
     const maxRows = Math.floor((430 - LIST_Y) / ROW_H);
     watch.slice(0, maxRows).forEach((r, i) => {
       const y = LIST_Y + i * ROW_H;
-      stxt(r.n || r.c || '—', QX, y + 28, 20, '#F5F5F5');
-      stxt(r.c || '', QX, y + 56, 14, '#6B7280');
+      stxt(r.n || r.c || '—', QX, y + 22, 20, '#F5F5F5');
+      stxt(r.c || '', QR, y + 22, 16, '#6B7280', 'right');
       const col = skPctCol(r.pct);
       const price = skFmtPrice(r.p);
-      stxt(price, PRICE_X, y + 42, 30, col, 'left', 600);
-      font(30, 600);
-      stxt(skFmtPct(r.pct), PRICE_X + g.measureText(price).width + 10, y + 46, 18, col, 'left');
+      stxt(price, QX, y + 72, 48, col, 'left', 600);
+      font(48, 600);
+      stxt(skFmtPct(r.pct), QX + g.measureText(price).width + 12, y + 78, 20, col, 'left');
     });
   }
   dots(7, 1);
