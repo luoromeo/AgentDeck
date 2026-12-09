@@ -1200,6 +1200,11 @@ static void stocks_paint(const Buddy *m) {
     uint32_t col = sk_pct_col(r->pct);
     lv_obj_set_style_text_color(sk_ix_price[i], lv_color_hex(col), 0);
     lv_obj_set_style_text_color(sk_ix_pct[i], lv_color_hex(col), 0);
+    // % 贴在价后面（按字形宽度），别甩到列右缘空一大截
+    lv_point_t sz;
+    lv_txt_get_size(&sz, pb, &lv_font_montserrat_30, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int x = HEAD_X + i * (HEAD_W / 2);
+    lv_obj_set_x(sk_ix_pct[i], x + sz.x + 10);
   }
   uint8_t n = m->sk_wn;
   if (n > BUDDY_MAX_STOCKS) n = BUDDY_MAX_STOCKS;
@@ -1233,14 +1238,13 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     lv_obj_set_width(sk_ix_name[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_name[i], LV_LABEL_LONG_DOT);
 
-    // 价占左段，% 贴右——同基线，不是上下叠
+    // 价左对齐；% 的 x 在 stocks_paint 里按价宽贴过去
     sk_ix_price[i] = mk_label(p, &lv_font_montserrat_30, C_TEXT, "-", x, CONTENT_Y + 28);
-    lv_obj_set_width(sk_ix_price[i], col_w - 100);
+    lv_obj_set_width(sk_ix_price[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_price[i], LV_LABEL_LONG_CLIP);
 
-    sk_ix_pct[i] = mk_label(p, font_mix_16(), C_DIM, "-", x + col_w - 96, CONTENT_Y + 42);
-    lv_obj_set_width(sk_ix_pct[i], 92);
-    lv_obj_set_style_text_align(sk_ix_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
+    sk_ix_pct[i] = mk_label(p, font_mix_16(), C_DIM, "-", x + 100, CONTENT_Y + 42);
+    lv_obj_set_width(sk_ix_pct[i], 100);
   }
 
   sk_stale_lb = mk_label(p, font_mix_14(), C_ACC, "延时", HEAD_R - 52, CONTENT_Y);
