@@ -658,21 +658,22 @@ function skFmtPct(pct) {
   return s;
 }
 function drawStocks() {
-  // 对齐固件：自选单行 名24 | 价20 | %20贴价后；指数价20/%18
+  // 对齐固件：名左；价/% 同 24、右对齐成列（% 贴右，价在 % 左）
   const sk = (st && st.sk) || {};
   const ix = sk.ix || [];
   const watch = sk.w || [];
   const colW = QW / 2;
-  const IX_H = 82, LIST_Y = 90, ROW_H = 58, PRICE_X = QX + 168;
+  const IX_H = 82, LIST_Y = 90, ROW_H = 58;
+  const PCT_W = 118, PRICE_W = 128, NUM_GAP = 12;
   for (let i = 0; i < 2; i++) {
     const r = ix[i] || {};
     const x = QX + i * colW;
+    const colR = x + colW - 2;
     stxt(r.n || r.c || '—', x, 30, 16, '#6B7280');
     const col = skPctCol(r.pct);
-    const price = skFmtPrice(r.p);
-    stxt(price, x, 64, 20, col, 'left', 600);
-    font(20, 600);
-    stxt(skFmtPct(r.pct), x + g.measureText(price).width + 8, 64, 18, col, 'left');
+    // 半列 ~206：价94 + 间隙6 + %100，跟固件一致
+    stxt(skFmtPrice(r.p), colR - 100 - 6, 64, 24, col, 'right', 600);
+    stxt(skFmtPct(r.pct), colR, 64, 24, col, 'right');
   }
   if (sk.stale) stxt('延时', QR - 8, 30, 14, '#F59E0B', 'right');
   g.fillStyle = 'rgba(255,255,255,.06)';
@@ -682,14 +683,14 @@ function drawStocks() {
     stxt('waiting for quotes…', QX + QW / 2, 240, 18, '#9CA3AF', 'center');
   } else {
     const maxRows = Math.floor((430 - LIST_Y) / ROW_H);
+    const pctX = QX + QW - PCT_W;
+    const priceX = pctX - NUM_GAP - PRICE_W;
     watch.slice(0, maxRows).forEach((r, i) => {
       const y = LIST_Y + i * ROW_H;
       stxt(r.n || r.c || '—', QX, y + 36, 24, '#F5F5F5');
       const col = skPctCol(r.pct);
-      const price = skFmtPrice(r.p);
-      stxt(price, PRICE_X, y + 36, 20, col, 'left', 600);
-      font(20, 600);
-      stxt(skFmtPct(r.pct), PRICE_X + g.measureText(price).width + 10, y + 36, 20, col, 'left');
+      stxt(skFmtPrice(r.p), priceX + PRICE_W, y + 36, 24, col, 'right', 600);
+      stxt(skFmtPct(r.pct), pctX + PCT_W, y + 36, 24, col, 'right');
     });
   }
   dots(7, 1);
