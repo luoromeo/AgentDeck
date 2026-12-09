@@ -12,6 +12,8 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <cerrno>
+#include <cstring>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <lwip/sockets.h>
 #include <mbedtls/sha256.h>
@@ -144,6 +146,8 @@ static bool     g_has_th = false;
 
 static uint32_t g_boot = 0;
 static bool     g_sta_tried = false;
+static bool     g_sta_early = false;  // net_wifi_early 已 begin，net_begin 里别再掐一次
+static void scan_poll();              // early 扫 PC 时在定义前就要调
 
 // 离线时钟页的时间/天气（实现在文件末尾，net_begin/net_tick 里要用）
 static void wx_load();
@@ -159,6 +163,7 @@ static int      g_host_n = 0;
 // 配网状态
 static int      g_wifi_stage = 0;      // 0 idle / 1 connecting / 2 ok / 3 fail
 static uint32_t g_wifi_to = 0;
+static uint8_t  g_wifi_fail = 0;       // stage==3 时：1 像密码错 / 2 找不到网 / 3 超时
 static char     g_try_ssid[33] = "";
 static char     g_try_pwd[64]  = "";
 static bool     g_ever_up      = false; // 这次开机有没有真连上过（决定要不要退回热点）
@@ -290,6 +295,7 @@ static String bearer() {
 // ---------------------------------------------------------------------------
 static void ap_on() {
   if (info.ap) return;
+  // 冷启无凭证时才走这里。失败 STA 之后不要调（会崩）——见 net_tick。
   WiFi.mode(WIFI_AP_STA);
   uint8_t mac[6];
   WiFi.macAddress(mac);
@@ -300,18 +306,101 @@ static void ap_on() {
   Serial.printf("[net] ap %s  %s\n", info.ap_ssid, WiFi.softAPIP().toString().c_str());
 }
 
+static void on_wifi_arduino_event(arduino_event_id_t event, arduino_event_info_t info_ev) {
+  // 只打关键诊断：断开原因能区分密码错(15)/找不到AP(201)/握手失败等
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    Serial.printf("[wifi] disconnected reason=%u heap=%u largest=%u\n",
+                  (unsigned)info_ev.wifi_sta_disconnected.reason,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    // 用 WiFi.localIP()：不同 Arduino-ESP32 版本 got_ip 结构字段名不一致
+    Serial.printf("[wifi] got ip %s\n", WiFi.localIP().toString().c_str());
+  }
+}
+
 static void sta_try() {
   String ssid = prefs.getString("ssid", "");
   String pwd  = prefs.getString("pwd", "");
   if (!ssid.length()) return;
   g_sta_tried = true;
+  strncpy(info.ssid, ssid.c_str(), sizeof(info.ssid) - 1);
+  // early 已经 begin 过：再 begin/disconnect 会打断握手或踩 WIFI_STATE
+  if (g_sta_early) {
+    Serial.printf("[net] sta already early -> %s status=%d\n",
+                  ssid.c_str(), (int)WiFi.status());
+    return;
+  }
   WiFi.mode(info.ap ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname("agentdeck");
   // 见 net_tick 里 sta up 处注释：server 模式必须关 modem sleep
   WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(), pwd.c_str());
-  strncpy(info.ssid, ssid.c_str(), sizeof(info.ssid) - 1);
   Serial.printf("[net] sta -> %s\n", ssid.c_str());
+}
+
+void net_wifi_early() {
+  // 必须在 DMA 帧缓冲 / ui_init 之前：那两坨会把内部堆撕碎，
+  // 随后 WPA 的 esp-aes 分配失败 → 永远连不上（串口刷 Failed to allocate memory）。
+  static bool once = false;
+  if (once) return;
+  once = true;
+
+  WiFi.onEvent(on_wifi_arduino_event);
+
+  Preferences p;
+  if (!p.begin("buddy", true /*readonly*/)) {
+    Serial.println("[net] early: no NVS");
+    return;
+  }
+  String ssid = p.getString("ssid", "");
+  String pwd  = p.getString("pwd", "");
+  p.end();
+  if (!ssid.length()) {
+    Serial.println("[net] early: no saved wifi");
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("agentdeck");
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid.c_str(), pwd.c_str());
+  g_sta_early = true;
+  g_sta_tried = true;
+  g_boot = millis();
+  strncpy(info.ssid, ssid.c_str(), sizeof(info.ssid) - 1);
+  Serial.printf("[net] early sta -> %s heap=%u largest=%u\n",
+                ssid.c_str(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+
+  // 尽量在 UI 占堆前拿下 IP；黑屏多等几秒，总比 AES OOM 好
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+    delay(100);
+  }
+  Serial.printf("[net] early wait %lums status=%d heap=%u largest=%u\n",
+                (unsigned long)(millis() - t0), (int)WiFi.status(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+
+  // 堆还整的时候先扫电脑。UI/DMA 建完后再广播，串口常见：
+  //   endPacket(): could not send data: 12  → 永远 0 host
+  if (WiFi.status() == WL_CONNECTED) {
+    info.sta = true;
+    String ip = WiFi.localIP().toString();
+    strncpy(info.ip, ip.c_str(), sizeof(info.ip) - 1);
+    strncpy(info.ssid, WiFi.SSID().c_str(), sizeof(info.ssid) - 1);
+    info.rssi = (int8_t)WiFi.RSSI();
+    net_scan_start();
+    uint32_t t1 = millis();
+    while (g_scanning && millis() - t1 < NET_SCAN_MS + 200) {
+      scan_poll();
+      delay(20);
+    }
+    Serial.printf("[net] early scan hosts=%d\n", g_host_n);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -361,12 +450,18 @@ static void h_state() {
   info.last_push = millis();
   if (on_frame) on_frame(body.c_str(), body.length());
 
-  // 回执里捎带"用户点开了哪条会话"。设备是 server，只有电脑来推送时才有机会说话，
-  // 所以想看详情只能借这条回执；电脑收到后下一帧回一个 dt（见 proto.cpp）。
-  char want[BUDDY_SID_LEN];
-  if (ui_take_want(want, sizeof(want))) {
-    char b[96];
-    snprintf(b, sizeof(b), "{\"ok\":true,\"want\":{\"k\":\"d\",\"sid\":\"%s\"}}", want);
+  // 回执捎带 want：会话详情(d) 或自选图(sk)。设备是 server，只能借推送回执说话。
+  char wk[4], wid[16], wm[4];
+  if (ui_take_want(wk, sizeof(wk), wid, sizeof(wid), wm, sizeof(wm))) {
+    char b[128];
+    if (!strcmp(wk, "sk")) {
+      snprintf(b, sizeof(b),
+               "{\"ok\":true,\"want\":{\"k\":\"sk\",\"c\":\"%s\",\"m\":\"%s\"}}",
+               wid, wm[0] ? wm : "m");
+    } else {
+      snprintf(b, sizeof(b),
+               "{\"ok\":true,\"want\":{\"k\":\"d\",\"sid\":\"%s\"}}", wid);
+    }
     send_json(200, b);
     return;
   }
@@ -418,19 +513,41 @@ static void h_notfound() { send_err(404, "not_found", "no such endpoint"); }
 // ---------------------------------------------------------------------------
 // 扫描：广播找电脑
 // ---------------------------------------------------------------------------
+static bool udp_send_find(IPAddress dest) {
+  if (!udp.beginPacket(dest, 8790)) return false;
+  if (udp.write((const uint8_t *)"AD_FIND_V1", 10) != 10) return false;
+  // endPacket==0：常见 errno=12（UI 吃完堆后 pbuf 分配失败）
+  return udp.endPacket() != 0;
+}
+
 void net_scan_start() {
+  // 先备份：UI 后发包常失败，不能把 early 扫到的主机表清空后留 0
+  PcHost bak[NET_MAX_HOSTS];
+  int bak_n = g_host_n;
+  if (bak_n > 0) memcpy(bak, g_hosts, sizeof(PcHost) * (size_t)bak_n);
+
   g_host_n = 0;
   g_scanning = true;
   g_scan_to = millis() + NET_SCAN_MS;
 
   if (!info.sta && !info.ap) {
     g_scanning = false;
+    if (bak_n > 0) {
+      memcpy(g_hosts, bak, sizeof(PcHost) * (size_t)bak_n);
+      g_host_n = bak_n;
+    }
     return;
   }
 
   if (!udp.begin(8791)) {
-    Serial.println("[net] udp begin failed");
+    Serial.printf("[net] udp begin failed heap=%u largest=%u\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     g_scanning = false;
+    if (bak_n > 0) {
+      memcpy(g_hosts, bak, sizeof(PcHost) * (size_t)bak_n);
+      g_host_n = bak_n;
+    }
     return;
   }
 
@@ -438,11 +555,24 @@ void net_scan_start() {
   IPAddress mask = WiFi.subnetMask();
   IPAddress bc(ip[0] | (uint8_t)~mask[0], ip[1] | (uint8_t)~mask[1],
                ip[2] | (uint8_t)~mask[2], ip[3] | (uint8_t)~mask[3]);
+  IPAddress all(255, 255, 255, 255);
 
-  udp.beginPacket(bc, 8790);
-  udp.write((const uint8_t *)"AD_FIND_V1", 10);
-  udp.endPacket();
-  Serial.printf("[net] scan -> %s\n", bc.toString().c_str());
+  bool sent = false;
+  for (int t = 0; t < 4 && !sent; t++) {
+    if (t) delay(40);
+    bool a = udp_send_find(bc);
+    bool b = udp_send_find(all);
+    sent = a || b;
+  }
+  Serial.printf("[net] scan -> %s / 255.255.255.255 sent=%d heap=%u largest=%u\n",
+                bc.toString().c_str(), (int)sent,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  if (!sent && bak_n > 0) {
+    // 这轮广播没发出去：继续听一会儿，同时立刻把旧结果还给 UI
+    memcpy(g_hosts, bak, sizeof(PcHost) * (size_t)bak_n);
+    g_host_n = bak_n;
+  }
 }
 
 bool net_scanning() { return g_scanning; }
@@ -497,24 +627,24 @@ static void scan_poll() {
 // ---------------------------------------------------------------------------
 void net_wifi_scan_start() {
   if (g_wifi_stage == 1) return;    // 正在连，别拿扫描去打断握手
-  // AP_STA 下也能扫；纯 AP 模式没有 STA 射频，扫不到东西
-  if (!info.ap && !info.sta) ap_on();
+  // 硬规则（本机 COM9 实测）：失败 STA 之后再 softAP → wifi_softap_start Load fault 重启循环。
+  // 扫热点只需要 STA 射频，没连上也能扫。冷启无凭证时 net_begin 已 ap_on，这里绝不再起 SoftAP。
+  if (!info.ap && !info.sta) {
+    WiFi.mode(WIFI_STA);
+    delay(40);
+  }
   g_ap_n = -1;                      // 结果表作废，等这轮扫完重建
 
-  // 根因（arduino-esp32#8916 + 本机 COM9 实测）：
-  // 1) STA 还在握手 / 连失败后 auto-reconnect 占射频 → esp_wifi_scan_start
-  //    回 ESP_ERR_WIFI_STATE → Arduino 包装成 WIFI_SCAN_FAILED(-2)；
-  // 2) SoftAP 刚起来、或刚 WiFi.disconnect() 后立刻扫，同样 -2。
-  // 复现：开机连旧 SSID(luohouse) 超时开 AP → 配网页 = "scan failed"。
-  // 对策：停掉未完成 STA（保住 SoftAP）→ 等 AP 够老 → disconnect 后再 settle。
+  // 根因（arduino-esp32#8916）：STA 握手/auto-reconnect 占射频 → scan -2。
+  // 对策：停掉未完成 STA；若已有冷启 SoftAP 则等它够老。不要为了扫去 ap_on。
   if (!info.sta) {
     WiFi.setAutoReconnect(false);
-    if (g_ap_at) {
+    if (info.ap && g_ap_at) {
       uint32_t age = millis() - g_ap_at;
-      if (age < 1000) delay(1000 - age);   // SoftAP <1s 时扫必失败
+      if (age < 1000) delay(1000 - age);
     }
     WiFi.disconnect(false /*wifioff*/, false /*erase*/);
-    delay(400);                            // disconnect 后也要给射频喘息
+    delay(400);
   }
 
   int16_t r = WiFi.scanNetworks(true /*async*/, false /*show_hidden*/,
@@ -593,23 +723,44 @@ bool net_wifi_ap_get(int idx, WifiAp *out) {
 void net_wifi_apply(const char *ssid, const char *pwd) {
   if (!ssid || !ssid[0]) return;
   strncpy(g_try_ssid, ssid, sizeof(g_try_ssid) - 1);
+  g_try_ssid[sizeof(g_try_ssid) - 1] = 0;
   strncpy(g_try_pwd, pwd ? pwd : "", sizeof(g_try_pwd) - 1);
+  g_try_pwd[sizeof(g_try_pwd) - 1] = 0;
 
-  // 连着也留着热点：密码错了还能开网页 /api/wifi 再填一次，不至于变砖
-  if (!info.ap) ap_on();
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.disconnect(false, false);
+  // 已有冷启 SoftAP 才保留 AP_STA；失败 STA 后再 ap_on 会崩重启。
+  // 屏上配网走纯 STA begin（与能用的 sta_try 同一条路）。
+  if (info.ap) {
+    WiFi.mode(WIFI_AP_STA);
+  } else {
+    WiFi.mode(WIFI_STA);
+  }
+  WiFi.setHostname("agentdeck");
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
 
   g_wifi_stage = 1;
-  g_wifi_to = millis() + 18000;
-  WiFi.setAutoReconnect(true);   // 用户刚选的网，允许掉线重连
+  g_wifi_to = millis() + 45000;
+  g_boot = millis();
+  g_sta_early = true;  // 已经 begin，避免 sta_try / tick 再掐
+  g_sta_tried = true;
   WiFi.begin(g_try_ssid, g_try_pwd);
   Serial.printf("[wifi] trying %s\n", g_try_ssid);
 }
 
 int  net_wifi_stage() { return g_wifi_stage; }
 void net_wifi_stage_reset() { if (g_wifi_stage != 1) g_wifi_stage = 0; }
+int  net_wifi_fail_reason() { return (int)g_wifi_fail; }
 bool net_has_wifi() { return prefs.getString("ssid", "").length() > 0; }
+
+void net_wifi_retry() {
+  if (!net_has_wifi()) return;
+  g_boot = millis();
+  g_wifi_stage = 0;
+  // 用户点重试：必须真正再 begin；early 标志会让 sta_try 直接 return
+  g_sta_early = false;
+  Serial.println("[net] sta retry (user)");
+  sta_try();
+}
 
 bool net_wifi_saved_pwd(const char *ssid, char *out, size_t n) {
   if (!ssid || !out || !n) return false;
@@ -624,6 +775,9 @@ bool net_wifi_saved_pwd(const char *ssid, char *out, size_t n) {
 // 提交配对码
 // ---------------------------------------------------------------------------
 static const char *err_text(int http_code, const String &resp) {
+  // http<=0：根本没连上电脑（超时/拒连/防火墙），不是码错。
+  // 以前一律 "refused the request"，密码对的用户会以为 PC 在拒码。
+  if (http_code <= 0) return "cannot reach the computer";
   JsonDocument doc;
   if (!deserializeJson(doc, resp)) {
     const char *e = doc["err"] | "";
@@ -637,7 +791,34 @@ static const char *err_text(int http_code, const String &resp) {
   return "the pc refused the request";
 }
 
+// 配对不能在 LVGL 点击回调里同步跑 HTTPClient：
+// loop 任务栈只有 ~8KB，事件嵌套 + WiFiClient/HTTPClient/String 一压就栈溢出，
+// 表现就是点 OK 立刻重启，屏上像"配对失败"。改成只排队，net_tick 里跑。
+static bool g_pair_want = false;
+static int  g_pair_idx = -1;
+static char g_pair_code[8] = "";
+
 void net_pair_submit(int idx, const char *code) {
+  if (idx < 0 || idx >= g_host_n) {
+    if (on_pair_done) on_pair_done(false, "no computer selected");
+    return;
+  }
+  if (!code || strlen(code) != 6) {
+    if (on_pair_done) on_pair_done(false, "need 6 digits");
+    return;
+  }
+  g_pair_idx = idx;
+  snprintf(g_pair_code, sizeof(g_pair_code), "%s", code);
+  g_pair_want = true;
+  Serial.printf("[pair] queued -> %s:%u code=%s heap=%u largest=%u\n",
+                g_hosts[idx].ip, (unsigned)g_hosts[idx].port, g_pair_code,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
+static void pair_run() {
+  g_pair_want = false;
+  int idx = g_pair_idx;
   if (idx < 0 || idx >= g_host_n) {
     if (on_pair_done) on_pair_done(false, "no computer selected");
     return;
@@ -645,21 +826,36 @@ void net_pair_submit(int idx, const char *code) {
 
   PcHost &h = g_hosts[idx];
   String url = String("http://") + h.ip + ":" + h.port + "/pair/claim";
-  String body = String("{\"code\":\"") + code + "\",\"device\":{\"id\":\"" + g_devid +
-                "\",\"name\":\"AgentDeck-" + g_devid + "\",\"port\":80,\"fw\":\"" BUDDY_FW_VERSION "\"}}";
+  String body = String("{\"code\":\"") + g_pair_code +
+                "\",\"device\":{\"id\":\"" + g_devid +
+                "\",\"name\":\"AgentDeck-" + g_devid +
+                "\",\"port\":80,\"fw\":\"" BUDDY_FW_VERSION "\"}}";
 
-  Serial.printf("[pair] claim -> %s code=%s\n", url.c_str(), code);
+  Serial.printf("[pair] claim -> %s (sta %s) heap=%u largest=%u\n",
+                url.c_str(), WiFi.localIP().toString().c_str(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
+  // 与 wx_fetch 同一套：显式 WiFiClient + connect timeout。
+  // 裸 http.begin(url) 在 C6 上偶发直接 -1，看起来像 PC 拒码。
+  WiFiClient client;
+  client.setTimeout(5000);
   HTTPClient http;
-  http.setTimeout(6000);
-  if (!http.begin(url)) {
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
+  http.setReuse(false);
+  if (!http.begin(client, url)) {
+    client.stop();
+    Serial.println("[pair] begin fail");
     if (on_pair_done) on_pair_done(false, "cannot reach the computer");
     return;
   }
   http.addHeader("Content-Type", "application/json");
+  http.addHeader("Connection", "close");
   int st = http.POST(body);
   String resp = http.getString();
   http.end();
+  client.stop();
 
   if (st != 200) {
     Serial.printf("[pair] fail http %d %s\n", st, resp.c_str());
@@ -907,22 +1103,20 @@ void net_tick() {
     info.sta = false;
     info.rssi = 0;
     if (info.ap) strncpy(info.ip, WiFi.softAPIP().toString().c_str(), sizeof(info.ip) - 1);
-    // STA 起了但 25 秒没连上 —— 大概率密码换了，退回配网热点。
-    // 只在"这次开机从没连上过"时才退：已经连上过的设备偶发掉线不该开热点。
-    if (g_sta_tried && !g_ever_up && g_wifi_stage != 1 && !info.ap && millis() - g_boot > 25000) {
-      Serial.println("[net] sta timeout -> ap");
-      // 关掉 auto-reconnect：否则 AP_STA 起来后还会偷偷去连旧 SSID，
-      // 射频一直 BUSY，配网页扫热点永久 WIFI_SCAN_FAILED。
-      WiFi.setAutoReconnect(false);
-      WiFi.disconnect(false /*wifioff*/, false /*erase*/);
-      ap_on();
+    // 失败 STA 后不要 ap_on（wifi_softap_start 会崩）。
+    // 也不要 disconnect+begin（会掐死还在握手的正确密码）。
+    // 交给 autoReconnect；只打一行日志，别每 tick 刷。
+    if (g_sta_tried && !g_ever_up && g_wifi_stage != 1 && !info.ap &&
+        millis() - g_boot > 60000) {
+      g_boot = millis();
+      Serial.printf("[net] sta still down status=%d (waiting)\n", (int)st);
     }
-    // 连过、但掉线超过 1 分钟（换了路由器 / 改了密码）：重新开热点，
-    // 至少 192.168.4.1 的网页配网和屏上配网都还能进去
-    if (g_ever_up && g_wifi_stage != 1 && !info.ap && g_last_up && millis() - g_last_up > 60000) {
-      Serial.println("[net] lost ap for 60s -> ap back");
-      WiFi.setAutoReconnect(false);
-      ap_on();
+    if (g_ever_up && g_wifi_stage != 1 && !info.ap && g_last_up &&
+        millis() - g_last_up > 60000) {
+      g_last_up = millis();
+      Serial.println("[net] lost 60s -> reconnect");
+      WiFi.setAutoReconnect(true);
+      WiFi.reconnect();
     }
   }
 
@@ -934,19 +1128,25 @@ void net_tick() {
       g_wifi_stage = 2;
       g_sta_tried = true;
       g_ever_up = true;
-      // 连上了就关掉热点省电（网页配网这条路只在没网时才需要）
       info.ap = false;
       WiFi.mode(WIFI_STA);
       Serial.printf("[wifi] ok %s -> %s\n", g_try_ssid, info.ip);
     } else if (millis() > g_wifi_to) {
+      int code = (int)st;
       g_wifi_stage = 3;
-      WiFi.disconnect(false, false);
-      Serial.println("[wifi] failed");
+      g_wifi_fail = (code == WL_CONNECT_FAILED) ? 1
+                  : (code == WL_NO_SSID_AVAIL)  ? 2
+                  : 3;
+      Serial.printf("[wifi] failed status=%d\n", code);
+      // 失败也不 disconnect：让用户立刻 Retry / 协议栈继续试
     }
   }
 
   scan_poll();
-  wx_tick();
+  // 配对优先于天气：claim 要占 TCP/堆；未配对去拉 open-meteo 只会 DNS 堵 loop，
+  // 还把 :80 弄到桥接 hello 都超时（实测 192.168.1.190:80 timed out）。
+  if (g_pair_want) pair_run();
+  else if (info.paired) wx_tick();
 }
 
 const NetInfo *net_info() { return &info; }

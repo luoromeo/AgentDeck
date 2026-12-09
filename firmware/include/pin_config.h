@@ -43,8 +43,10 @@
   #define PIN_BOOT 9
   #define PIN_KEY  10
 
-  // 没有 PSRAM：整屏 450KB 放不下，缓冲只能 1/10 屏
-  #define BUDDY_FB_DIV 10
+  // 没有 PSRAM：整屏 450KB 放不下。原先 1/10 在 UI 建完后内部堆只剩 ~8KB，
+  // 配对 HTTP / UDP 应答都会 OOM（甚至 LVGL 回调里跑 HTTPClient 直接栈崩重启）。
+  // 1/12 大约多挤出 ~23KB 给 lwIP，翻页仍靠脏矩形，观感可接受。
+  #define BUDDY_FB_DIV 12
 
   // QSPI 时钟。整屏 480x480x2B = 450KB，40MHz 四线 = 20MB/s，光传输就 23ms ——
   // 这就是"翻页不顺"的根。80MHz 能砍一半，但要看板子走线撑不撑得住（撑不住

@@ -183,18 +183,18 @@ let t0 = performance.now();
 
 // 设备形态：未配对时只有配对页；配对后左右滑可见序列（pages + SETTINGS 钉尾）
 // ui.page = 可见序列下标；内容 id 用 pageIdAt()，跟固件 UI_V_* 重映射同构。
-const PAGE_IDS = ['water','stocks','quota','tasks','stats','devices','settings'];
+const PAGE_IDS = ['water','stocks','quota','tasks','devices','settings'];
 const PAGE_NAME_MAP = {
   water:'Water', stocks:'Stocks', quota:'Quota', tasks:'Tasks',
-  stats:'Stats', devices:'Devices', settings:'Settings',
+  devices:'Devices', settings:'Settings',
 };
 let layout = {
-  pages: ['water','stocks','quota','tasks','stats','devices'],
+  pages: ['water','stocks','quota','tasks','devices'],
   home: 'quota',
 };
 function visList() {
   const pages = (layout.pages || []).filter(p => PAGE_IDS.includes(p) && p !== 'settings');
-  const base = pages.length ? pages : PAGE_IDS.slice(0, 6);
+  const base = pages.length ? pages : PAGE_IDS.slice(0, 5);
   return base.concat(['settings']);
 }
 function visCount() { return visList().length; }
@@ -224,13 +224,16 @@ function applyLayout(cfg) {
     && pages.every((p, i) => p === layout.pages[i])
     && home === layout.home;
   layout = { pages, home };
+  // 版式变了 → 回 home（对齐固件 layout_remap(go_home)）；
+  // 没变则只夹紧下标，别把用户滑到的页拽走。
   if (!same) ui.page = visIndex(home);
   else ui.page = Math.max(0, Math.min(visCount() - 1, ui.page));
 }
 function dotsFor(id) { dots(visCount(), visIndex(id)); }
 
 let ui = {
-  page: 0, paired: true,
+  // 跟设备一致：落地页是 layout.home（默认 quota），不是可见序列第 0 个（喝水）
+  page: 0, paired: true, sta: true,
   // 配对：设备是申请方。scan 找电脑，key 输电脑上显示的 6 位码。
   pairMode: 'scan', scanning: true, hosts: [], sel: -1, code: '', pairMsg: '',
   ap: false,
@@ -239,6 +242,7 @@ let ui = {
   batt: '82%', client: 'DESKTOP-8KQ',
   bright: 180,
 };
+ui.page = visIndex(layout.home);
 
 // 方便直接看某一屏：?unpaired=1  或  ?page=1
 let presetPair = false;
@@ -252,6 +256,12 @@ let battPct = 78, battChg = false;
     ui.hosts = [{ name: 'DESKTOP-8KQ', ip: '192.168.5.6' }];
     presetPair = true;
   }
+  // 已配对无网门禁（对齐固件 pan_nowifi）
+  if (q.get('nowifi') === '1') {
+    ui.paired = true;
+    ui.sta = false;
+    presetPair = true;
+  }
   if (q.get('pair') === 'key') {
     ui.paired = false;
     ui.scanning = false;
@@ -262,8 +272,8 @@ let battPct = 78, battChg = false;
     presetPair = true;
   }
   if (q.get('page') !== null) {
-    // ?page= 仍按内容列号（0 Water … 6 Settings），再映射到当前可见序列下标。
-    const raw = Math.max(0, Math.min(6, parseInt(q.get('page'), 10) || 0));
+    // ?page= 按 PAGE_IDS 列号（0 Water … 5 Settings），再映射到当前可见序列下标。
+    const raw = Math.max(0, Math.min(PAGE_IDS.length - 1, parseInt(q.get('page'), 10) || 0));
     ui.page = visIndex(PAGE_IDS[raw]);
   }
   // ?shot=1 只留屏（配合无头浏览器截 480×480，见 docs/screens/）
@@ -401,80 +411,88 @@ function dots(n, idx) {
 }
 
 // ---- 配对页：设备是申请方（找电脑 → 输码）----
-// 这一页仍用 240 单位画完放大 2 倍：它是流程页不是数据页，字号少、放大也不难看。
-function pageHead(title, sub) {
-  txt(title, 17, 16, 9, 'rgba(255,255,255,.34)');
-  txt(sub, 17, 28, 12, 'rgba(255,255,255,.72)');
-}
-
+// 仍用 240 单位 ×2；字号按固件 480 版放大后的观感对齐（/2）。
 const KEYS = ['1','2','3','4','5','6','7','8','9','<','0','OK'];
 function keyRect(i) {
   const col = i % 3, row = Math.floor(i / 3);
-  return { x: 23 + col * 67, y: 76 + row * 34, w: 62, h: 30 };
+  return { x: 20 + col * 67, y: 89 + row * 39, w: 60, h: 33 };
 }
 
 function scanCardRect(i) {
-  return { x: 17, y: 62 + i * 50, w: 206, h: 44 };
+  return { x: 17, y: 76 + i * 31, w: 206, h: 28 };
 }
 
 function drawScan() {
-  pageHead('PAIR', 'find your computer');
+  txt('PAIR', 17, 16, 11, 'rgba(255,255,255,.4)');
+  txt('find your computer', 17, 32, 11, '#F5F5F5');
 
-  // Rescan 放在页脚：和标题挤在一行必然打架
-  g.fillStyle = '#1b1c21';
-  g.beginPath(); g.roundRect ? g.roundRect(160, 214, 63, 18, 6) : g.rect(160, 214, 63, 18); g.fill();
-  txt('Rescan', 191, 226, 7.5, 'rgba(255,255,255,.8)', 'center', 500);
+  g.fillStyle = '#0E0E0E';
+  g.beginPath(); g.roundRect ? g.roundRect(143, 20, 80, 24, 7) : g.rect(143, 20, 80, 24); g.fill();
+  txt('Scan again', 183, 36, 9, 'rgba(255,255,255,.88)', 'center', 500);
 
-  if (ui.scanning) {
-    txt('scanning the local network…', 120, 48, 8.5, 'rgba(255,255,255,.45)', 'center');
-    return;
+  // 对齐固件 sc_wifi：有没有网必须一眼能看出来
+  const wifiLine = ui.sta
+    ? ('WiFi · ' + (ui.ssid || 'office') + ' · ' + (ui.ip || '192.168.1.x'))
+    : 'WiFi off · tap setup below';
+  txt(wifiLine, 17, 56, 9, ui.sta ? '#F5F5F5' : '#F59E0B');
+
+  if (ui.scanning && !ui.hosts.length) {
+    txt('scanning the local network…', 17, 70, 9, 'rgba(255,255,255,.45)');
+  } else if (!ui.hosts.length) {
+    txt(ui.sta ? 'no computer found' : 'not on wifi yet', 17, 70, 9, 'rgba(255,255,255,.45)');
+    txt(ui.sta ? 'open AgentDeck on the PC' : 'tap WiFi setup below', 120, 120, 9, 'rgba(255,255,255,.4)', 'center');
+    if (ui.sta) txt('same WiFi · then Scan again', 120, 136, 8, 'rgba(255,255,255,.32)', 'center');
+  } else {
+    txt(ui.hosts.length + ' computer' + (ui.hosts.length > 1 ? 's' : '') + ' found - tap one',
+        17, 70, 9, 'rgba(255,255,255,.45)');
+    ui.hosts.slice(0, 4).forEach((h, i) => {
+      const r = scanCardRect(i);
+      g.fillStyle = '#0e0e0e';
+      g.beginPath(); g.roundRect ? g.roundRect(r.x, r.y, r.w, r.h, 7) : g.rect(r.x, r.y, r.w, r.h); g.fill();
+      txt(ell(h.name, 150, 11), 25, r.y + 12, 11, 'rgba(255,255,255,.9)');
+      txt(h.ip, 25, r.y + 24, 8, 'rgba(255,255,255,.42)');
+    });
   }
 
-  if (!ui.hosts.length) {
-    txt('no computer found', 120, 100, 9.5, 'rgba(255,255,255,.5)', 'center');
-    txt('same wifi? then Scan again', 120, 116, 8, 'rgba(255,255,255,.32)', 'center');
-    return;
-  }
-
-  txt(ui.hosts.length + ' computer' + (ui.hosts.length > 1 ? 's' : '') + ' found - tap one',
-      120, 48, 8.5, 'rgba(255,255,255,.45)', 'center');
-
-  ui.hosts.slice(0, 3).forEach((h, i) => {
-    const r = scanCardRect(i);
-    g.fillStyle = '#0e0e0e';
-    g.beginPath(); g.roundRect ? g.roundRect(r.x, r.y, r.w, r.h, 8) : g.rect(r.x, r.y, r.w, r.h); g.fill();
-    txt(ell(h.name, 150, 10), 25, r.y + 18, 10, 'rgba(255,255,255,.9)');
-    txt(h.ip, 25, r.y + 34, 7.5, 'rgba(255,255,255,.42)');
-    txt('>', 208, r.y + 26, 11, 'rgba(255,255,255,.3)', 'right');
-  });
+  g.fillStyle = '#0E0E0E';
+  g.beginPath(); g.roundRect ? g.roundRect(17, 204, 206, 26, 7) : g.rect(17, 204, 206, 26); g.fill();
+  txt(ui.sta ? 'Change WiFi' : 'WiFi setup', 120, 221, 11, '#F5F5F5', 'center', 500);
 }
 
 function drawKeypad() {
-  g.fillStyle = '#1b1c21';
-  g.beginPath(); g.roundRect ? g.roundRect(17, 10, 22, 18, 6) : g.rect(17, 10, 22, 18); g.fill();
-  txt('<', 28, 23, 9, 'rgba(255,255,255,.8)', 'center', 500);
+  g.fillStyle = '#0E0E0E';
+  g.beginPath(); g.roundRect ? g.roundRect(17, 18, 35, 24, 7) : g.rect(17, 18, 35, 24); g.fill();
+  txt('<', 34, 35, 12, 'rgba(255,255,255,.8)', 'center', 500);
 
-  txt('PAIR', 48, 17, 8, 'rgba(255,255,255,.34)');
-  const sel = ui.hosts[ui.sel] || { name: 'PC', ip: '' };
-  txt(ell(sel.name, 100, 9), 48, 31, 9, 'rgba(255,255,255,.75)');
+  txt('type the code from the pc', 60, 34, 10, 'rgba(255,255,255,.55)');
 
   const a = (ui.code + '___').slice(0, 3).split('').join(' ');
   const b = (ui.code.slice(3) + '___').slice(0, 3).split('').join(' ');
-  txt(a, 84, 54, 19, '#f5f5f5', 'center', 600);
-  txt(b, 156, 54, 19, '#f5f5f5', 'center', 600);
+  txt(a, 55, 60, 20, '#f5f5f5', 'center', 600);
+  txt(b, 134, 60, 20, '#f5f5f5', 'center', 600);
 
-  txt(ui.pairMsg || 'code from the pc', 120, 68, 7.5,
+  txt(ui.pairMsg || '', 120, 78, 8,
       ui.pairMsg ? '#f59e0b' : 'rgba(255,255,255,.34)', 'center');
 
   KEYS.forEach((k, i) => {
     const r = keyRect(i);
     const ok = k === 'OK';
-    g.fillStyle = ok ? '#f59e0b' : '#131417';
+    g.fillStyle = ok ? '#f59e0b' : '#0E0E0E';
     g.beginPath(); g.roundRect ? g.roundRect(r.x, r.y, r.w, r.h, 7) : g.rect(r.x, r.y, r.w, r.h); g.fill();
-    if (!ok) { g.strokeStyle = 'rgba(255,255,255,.06)'; g.strokeRect(r.x + .5, r.y + .5, r.w - 1, r.h - 1); }
-    txt(k, r.x + r.w / 2, r.y + r.h / 2 + 5, k.length > 1 ? 9 : 13,
+    txt(k, r.x + r.w / 2, r.y + r.h / 2 + 5, k.length > 1 ? 10 : 14,
         ok ? '#1a1200' : 'rgba(255,255,255,.88)', 'center', 600);
   });
+}
+
+function drawNoWifi() {
+  // 对齐固件 build_nowifi：拦住功能页，只留 Retry / Change WiFi
+  stxt('No WiFi', 240, 118, 20, '#F5F5F5', 'center');
+  stxt(ui.ssid || 'Demo-WiFi', 240, 168, 22, '#F5F5F5', 'center');
+  stxt('connection failed', 240, 210, 14, '#EF4444', 'center');
+  g.fillStyle = '#0E0E0E'; rrect(42, 280, 396, 64, 14); g.fill();
+  stxt('Retry', 240, 322, 24, '#F5F5F5', 'center', 500);
+  g.fillStyle = '#0E0E0E'; rrect(42, 360, 396, 64, 14); g.fill();
+  stxt('Change WiFi', 240, 402, 24, '#F5F5F5', 'center', 500);
 }
 
 function drawPair() {
@@ -502,7 +520,7 @@ function pairTap(e) {
   const p = canvasPoint(e);
 
   if (ui.pairMode === 'scan') {
-    if (p.x >= 160 && p.x <= 223 && p.y >= 214 && p.y <= 232) { fakeScan(); return; }
+    if (p.x >= 143 && p.x <= 223 && p.y >= 20 && p.y <= 44) { fakeScan(); return; }
     ui.hosts.forEach((h, i) => {
       if (!inRect(p, scanCardRect(i))) return;
       ui.sel = i; ui.code = ''; ui.pairMsg = '';
@@ -511,7 +529,7 @@ function pairTap(e) {
     return;
   }
 
-  if (p.x >= 17 && p.x <= 39 && p.y >= 10 && p.y <= 28) {
+  if (p.x >= 17 && p.x <= 52 && p.y >= 18 && p.y <= 42) {
     ui.pairMode = 'scan'; ui.code = ''; ui.pairMsg = ''; fakeScan(); return;
   }
 
@@ -708,13 +726,18 @@ function skFmtPct(pct) {
   const s = (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%';
   return s;
 }
+const SK_LIST_Y = 90, SK_ROW_H = 58;
+function skRowRect(i) {
+  return { x: QX, y: SK_LIST_Y + i * SK_ROW_H, w: QW, h: SK_ROW_H };
+}
+
 function drawStocks() {
   // 对齐固件：名左；价/% 同 24、按字宽紧贴成组贴右
   const sk = (st && st.sk) || {};
   const ix = sk.ix || [];
   const watch = sk.w || [];
   const colW = QW / 2;
-  const IX_H = 82, LIST_Y = 90, ROW_H = 58, NUM_GAP = 8;
+  const IX_H = 82, NUM_GAP = 8;
   for (let i = 0; i < 2; i++) {
     const r = ix[i] || {};
     const x = QX + i * colW;
@@ -735,15 +758,14 @@ function drawStocks() {
   if (!watch.length) {
     stxt('waiting for quotes…', QX + QW / 2, 240, 18, '#9CA3AF', 'center');
   } else {
-    const maxRows = Math.floor((430 - LIST_Y) / ROW_H);
+    const maxRows = Math.floor((430 - SK_LIST_Y) / SK_ROW_H);
     watch.slice(0, maxRows).forEach((r, i) => {
-      const y = LIST_Y + i * ROW_H;
+      const y = SK_LIST_Y + i * SK_ROW_H;
       stxt(r.n || r.c || '—', QX, y + 36, 24, '#F5F5F5');
       const col = skPctCol(r.pct);
       const price = skFmtPrice(r.p);
       const pct = skFmtPct(r.pct);
       font(24, 600);
-      const pw = g.measureText(price).width;
       const cw = g.measureText(pct).width;
       // 整组贴右：% 贴右缘，价紧挨其左
       stxt(pct, QR, y + 36, 24, col, 'right');
@@ -751,6 +773,137 @@ function drawStocks() {
     });
   }
   dotsFor('stocks');
+}
+
+// 自选分时/日K 覆盖层（对齐固件 pan_skd；预览走 /stocks/chart）
+let skChart = null; // {c,n,p,pct,m,pts,bars,err,loading}
+async function openSkChart(row, mode) {
+  if (!row || !row.c) return;
+  skChart = {
+    c: row.c, n: row.n || row.c, p: row.p, pct: row.pct,
+    m: mode === 'k' ? 'k' : 'm', pts: [], bars: [], err: '', loading: true,
+  };
+  draw();
+  try {
+    const r = await fetch(
+      '/stocks/chart?code=' + encodeURIComponent(row.c) +
+      '&mode=' + encodeURIComponent(skChart.m));
+    const j = await r.json();
+    if (!skChart || skChart.c !== row.c) return;
+    skChart = Object.assign(skChart, j, { loading: false });
+  } catch (e) {
+    if (skChart) { skChart.loading = false; skChart.err = 'fetch failed'; }
+  }
+  draw();
+}
+
+function drawSkChart() {
+  if (!skChart) return;
+  g.fillStyle = '#000'; g.fillRect(0, 0, 480, 480);
+  const name = skChart.n || skChart.c || '—';
+  const col = skPctCol(skChart.pct);
+  stxt(sEll(name, 200, 18), 34, 36, 18, '#F5F5F5');
+  stxt(skFmtPrice(skChart.p), 360, 36, 18, '#F5F5F5', 'right');
+  stxt(skFmtPct(skChart.pct), 446, 36, 18, col, 'right');
+  const mOn = skChart.m !== 'k';
+  stxt('分时', 34, 70, 18, mOn ? '#F5F5F5' : '#6B7280');
+  stxt('日K', 140, 70, 18, mOn ? '#6B7280' : '#F5F5F5');
+  g.fillStyle = '#F5F5F5';
+  if (mOn) g.fillRect(34, 76, 36, 2); else g.fillRect(140, 76, 36, 2);
+
+  const cx = 34, cy = 88, cw = 412, ch = 360;
+  g.fillStyle = '#0E0E0E'; rrect(cx, cy, cw, ch, 12); g.fill();
+
+  if (skChart.loading) {
+    stxt('…', 240, 270, 20, '#9CA3AF', 'center');
+    return;
+  }
+  if (skChart.err) {
+    stxt(String(skChart.err), 240, 270, 18, '#9CA3AF', 'center');
+    return;
+  }
+  // 对齐固件：左价右空、下时间；分时昨收 0 轴 + 白线；日K 红绿蜡烛 + 日期
+  const padL = 50, padR = 10, padT = 10, padB = 22;
+  const px1 = cx + padL, px2 = cx + cw - padR;
+  const py1 = cy + padT, py2 = cy + ch - padB;
+  const pw = px2 - px1, ph = py2 - py1;
+  const yOf = (price, lo, span) => py2 - (price - lo) / span * (ph - 1);
+  const dashH = (y, col) => {
+    g.strokeStyle = col; g.lineWidth = 1; g.setLineDash([4, 4]);
+    g.beginPath(); g.moveTo(px1, y); g.lineTo(px2, y); g.stroke();
+    g.setLineDash([]);
+  };
+  const fmtPx = (v) => Math.abs(v) >= 1000 ? v.toFixed(0)
+    : Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2);
+  const fmtMd = (t) => {
+    if (!t || t < 10000101) return '';
+    const m = Math.floor(t / 100) % 100, d = t % 100;
+    return m + '-' + String(d).padStart(2, '0');
+  };
+
+  if (mOn) {
+    const pts = skChart.pts || [];
+    if (pts.length < 2) { stxt('no data', 240, 270, 18, '#9CA3AF', 'center'); return; }
+    let lo = pts[0][1], hi = pts[0][1];
+    pts.forEach(p => { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; });
+    let prev = Number(skChart.prev);
+    if (!(prev > 0)) prev = pts[0][1];
+    let amp = Math.max(hi - prev, prev - lo, 0.01) * 1.08;
+    lo = prev - amp; hi = prev + amp;
+    const span = hi - lo;
+    dashH(yOf(hi, lo, span), 'rgba(55,65,81,.7)');
+    dashH(yOf(lo, lo, span), 'rgba(55,65,81,.7)');
+    // 0 轴白、加粗虚线
+    g.strokeStyle = '#F5F5F5'; g.lineWidth = 2; g.setLineDash([6, 4]);
+    g.beginPath(); g.moveTo(px1, yOf(prev, lo, span)); g.lineTo(px2, yOf(prev, lo, span)); g.stroke();
+    g.setLineDash([]);
+    stxt(fmtPx(hi), px1 - 4, yOf(hi, lo, span) + 4, 12, '#EF4444', 'right');
+    stxt(fmtPx(prev), px1 - 4, yOf(prev, lo, span) + 4, 12, '#F5F5F5', 'right');
+    stxt(fmtPx(lo), px1 - 4, yOf(lo, lo, span) + 4, 12, '#22C55E', 'right');
+    stxt('09:30', px1, py2 + 14, 12, '#F5F5F5');
+    stxt('11:30', px1 + pw / 2, py2 + 14, 12, '#F5F5F5', 'right');
+    stxt('15:00', px2, py2 + 14, 12, '#F5F5F5', 'right');
+    g.strokeStyle = '#F5F5F5'; g.lineWidth = 2; g.beginPath();
+    pts.forEach((p, i) => {
+      const x = px1 + i * (pw - 1) / (pts.length - 1);
+      const y = yOf(p[1], lo, span);
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    });
+    g.stroke();
+  } else {
+    const bars = skChart.bars || [];
+    if (!bars.length) { stxt('no data', 240, 270, 18, '#9CA3AF', 'center'); return; }
+    let lo = bars[0].l, hi = bars[0].h;
+    bars.forEach(b => { if (b.l < lo) lo = b.l; if (b.h > hi) hi = b.h; });
+    let span = hi - lo; if (span < 0.01) span = 0.01;
+    const pad = span * 0.08; lo -= pad; hi += pad; span = hi - lo;
+    const mid = (lo + hi) / 2;
+    dashH(yOf(hi, lo, span), 'rgba(55,65,81,.7)');
+    dashH(yOf(mid, lo, span), 'rgba(55,65,81,.7)');
+    dashH(yOf(lo, lo, span), 'rgba(55,65,81,.7)');
+    stxt(fmtPx(hi), px1 - 4, yOf(hi, lo, span) + 4, 12, '#F5F5F5', 'right');
+    stxt(fmtPx(mid), px1 - 4, yOf(mid, lo, span) + 4, 12, '#F5F5F5', 'right');
+    stxt(fmtPx(lo), px1 - 4, yOf(lo, lo, span) + 4, 12, '#F5F5F5', 'right');
+    const slot = pw / bars.length;
+    const bw = Math.max(1, slot - 3);
+    bars.forEach((b, i) => {
+      const up = b.c >= b.o;
+      const c = up ? '#EF4444' : '#22C55E';
+      const mx = px1 + i * slot + slot / 2;
+      const yH = yOf(b.h, lo, span), yL = yOf(b.l, lo, span);
+      const yO = yOf(b.o, lo, span), yC = yOf(b.c, lo, span);
+      g.strokeStyle = c; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(mx, yH); g.lineTo(mx, yL); g.stroke();
+      const top = Math.min(yO, yC), bot = Math.max(yO, yC);
+      g.fillStyle = c;
+      g.fillRect(mx - bw / 2, top, bw, Math.max(1, bot - top));
+    });
+    const d0 = fmtMd(bars[0].t), dm = fmtMd(bars[Math.floor(bars.length / 2)].t);
+    const d1 = fmtMd(bars[bars.length - 1].t);
+    if (d0) stxt(d0, px1, py2 + 14, 12, '#F5F5F5');
+    if (dm) stxt(dm, px1 + pw / 2, py2 + 14, 12, '#F5F5F5', 'right');
+    if (d1) stxt(d1, px2, py2 + 14, 12, '#F5F5F5', 'right');
+  }
 }
 
 // ---- 页 0 · WATER：喝水提醒就是这一页 ----
@@ -823,35 +976,7 @@ function drawQuota() {
   qNav('quota');
 }
 
-// ---- 已配对：左右滑动的七页 ----
-function fmtDaySecs(sec) {
-  sec = Math.max(0, sec | 0);
-  if (sec >= 3600) return Math.floor(sec / 3600) + 'h ' + String(Math.floor((sec % 3600) / 60)).padStart(2, '0') + 'm';
-  if (sec >= 60) return Math.floor(sec / 60) + 'm';
-  return sec + 's';
-}
-
-function drawStats() {
-  // 不写 TODAY：跟固件一样，卡顶 TASKS/TIME 本身就是标题。
-  const d = st.day || {};
-  const cards = [
-    ['TASKS', String(d.tasks ?? 0), 'sessions seen'],
-    ['TIME', fmtDaySecs(d.secs || 0), 'agent runtime'],
-    ['TOOLS', String(d.tools ?? 0), 'tool / step calls'],
-    ['LONGEST', fmtDaySecs(d.longest || 0), 'single run'],
-  ];
-  const gap = 12, cw = (QW - gap) / 2, ch = 156, y0 = 26;
-  cards.forEach((c, i) => {
-    const col = i % 2, row = (i / 2) | 0;
-    const x = QX + col * (cw + gap), y = y0 + row * (ch + gap);
-    g.fillStyle = '#0E0E0E'; rrect(x, y, cw, ch, 18); g.fill();
-    stxt(c[0], x + 16, y + 30, 16, '#9CA3AF');
-    stxt(c[1], x + 16, y + 78, 28, '#F5F5F5', 'left', 600);
-    stxt(c[2], x + 16, y + 128, 14, '#9CA3AF');
-  });
-  dotsFor('stats');
-}
-
+// ---- 已配对：左右滑动（SETTINGS 钉尾；今日统计页已删）----
 const ROWS = [
   ['WiFi',   () => ui.ssid || '-'],
   ['Address',() => ui.ip],
@@ -881,21 +1006,25 @@ function drawSettings() {
   g.fillStyle = 'rgba(255,255,255,.9)'; rrect(42, 56, 396 * ui.bright / 255, 14, 4); g.fill();
   g.beginPath(); g.arc(42 + 396 * ui.bright / 255, 63, 10, 0, 7); g.fill();
 
+  // 对齐固件：WiFi setup 主入口；Forget/Reboot 次行（Forget 会重启）
+  g.fillStyle = '#141414'; rrect(42, 92, 396, 52, 14); g.fill();
+  stxt('WiFi setup', 240, 126, 24, '#F5F5F5', 'center', 500);
+
   [['Forget WiFi', 42], ['Reboot', 248]].forEach(([label, x]) => {
     g.strokeStyle = '#4B5563'; g.lineWidth = 1;
-    rrect(x + 0.5, 92.5, 189, 63, 14); g.stroke();
-    stxt(label, x + 95, 134, 24, '#F5F5F5', 'center', 500);
+    rrect(x + 0.5, 156.5, 189, 51, 14); g.stroke();
+    stxt(label, x + 95, 190, 22, '#F5F5F5', 'center', 500);
   });
 
-  g.fillStyle = '#141414'; rrect(42, 174, 396, 64, 14); g.fill();
-  stxt('Update firmware', 58, 214, 24, '#F5F5F5');
-  stxt('tap to install', 422, 214, 22, '#F5F5F5', 'right');
+  g.fillStyle = '#141414'; rrect(42, 220, 396, 64, 14); g.fill();
+  stxt('Update firmware', 58, 260, 24, '#F5F5F5');
+  stxt('tap to install', 422, 260, 22, '#F5F5F5', 'right');
 
-  g.fillStyle = '#0E0E0E'; rrect(42, 256, 396, 178, 16); g.fill();
-  stxt('AgentDeck', 64, 290, 26, '#F5F5F5');
-  stxt('firmware 0.3.1', 64, 330, 22, '#F5F5F5');
-  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 64, 372, 22, '#F5F5F5');
-  stxt('bridge :8788   device :80', 64, 414, 22, '#F5F5F5');
+  g.fillStyle = '#0E0E0E'; rrect(42, 298, 396, 168, 16); g.fill();
+  stxt('AgentDeck', 64, 332, 26, '#F5F5F5');
+  stxt('firmware 0.3.1', 64, 372, 22, '#F5F5F5');
+  stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 64, 412, 22, '#F5F5F5');
+  stxt('bridge :8788   device :80', 64, 452, 22, '#F5F5F5');
 
   dotsFor('settings');
 }
@@ -1042,6 +1171,8 @@ function draw() {
     g.save(); g.scale(2, 2);           // 配对页仍是 240 单位画完放大
     drawPair();
     g.restore();
+  } else if (!ui.sta) {
+    drawNoWifi();
   } else if (SHOW_CLOCK) {
     drawClock();
   } else {
@@ -1051,12 +1182,13 @@ function draw() {
     else if (pid === 'stocks')  drawStocks();
     else if (pid === 'quota')   drawQuota();
     else if (pid === 'tasks')   drawTasks();
-    else if (pid === 'stats')   drawStats();
     else if (pid === 'devices') drawDevices();
     else                        drawSettings();
 
-    // 详情页盖在最上层：和固件一样，它是一整屏遮罩，不是第五个滑动页
-    if (detail) {
+    // 自选图 / 详情盖在最上层（对齐固件 pan_skd / pan_detail）
+    if (skChart) {
+      drawSkChart();
+    } else if (detail) {
       g.fillStyle = '#050505'; g.fillRect(0, 0, 480, 480);
       drawDetail(detail);
     }
@@ -1096,7 +1228,7 @@ const FAKE_STATE = {
   agg: 'wait', total: 3, needs: 1, connected: true,
   // 截图默认版式：与 pages.DEFAULT_* 一致，dots 才不会和正文错位
   pages: {
-    pages: ['water','stocks','quota','tasks','stats','devices'],
+    pages: ['water','stocks','quota','tasks','devices'],
     home: 'quota',
   },
   sessions: [
@@ -1202,7 +1334,17 @@ cv.addEventListener('pointerup', e => {
   if (!ui.paired) { pairTap(e); return; }
 
   if (Math.abs(dx) < 40) {
-    // 详情页开着：点哪儿都是"关掉"（固件也是这么做的，整屏都是关闭按钮）
+    // 详情 / 自选图开着：点空白关掉；点 Tab 切模式
+    if (skChart) {
+      const p = canvasPoint480(e);
+      if (p.y >= 52 && p.y <= 84 && p.x < 110) {
+        openSkChart(skChart, 'm'); return;
+      }
+      if (p.y >= 52 && p.y <= 84 && p.x >= 110 && p.x < 200) {
+        openSkChart(skChart, 'k'); return;
+      }
+      skChart = null; return;
+    }
     if (detail) { detail = null; return; }
     const pid = pageIdAt(ui.page);
     if (pid === 'water') {                      // 喝水页：整页都是"记一杯"
@@ -1211,6 +1353,15 @@ cv.addEventListener('pointerup', e => {
     }
     if (pid === 'settings') {
       // 喝水间隔在桥接；设置页只剩设备能力，点空白无动作
+      return;
+    }
+    if (pid === 'stocks') {
+      const p = canvasPoint480(e);
+      const watch = ((st && st.sk) || {}).w || [];
+      const maxRows = Math.floor((430 - SK_LIST_Y) / SK_ROW_H);
+      for (let i = 0; i < Math.min(watch.length, maxRows); i++) {
+        if (inRect(p, skRowRect(i))) { openSkChart(watch[i], 'm'); return; }
+      }
       return;
     }
     if (pid !== 'tasks') return;
@@ -1224,6 +1375,7 @@ cv.addEventListener('pointerup', e => {
     return;
   }
 
+  if (skChart) { skChart = null; return; }
   if (detail) { detail = null; return; }
   const n = visCount();
   ui.page = Math.max(0, Math.min(n - 1, ui.page + (dx < 0 ? 1 : -1)));

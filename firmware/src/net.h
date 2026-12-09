@@ -63,6 +63,10 @@ typedef void (*net_pair_cb)(bool paired);
 // 提交配对码的结果：ok=false 时 msg 是给屏幕看的一句话
 typedef void (*net_pair_done_cb)(bool ok, const char *msg);
 
+// 在分配 LVGL/DMA 大块之前调用：只踢一脚 STA（读 NVS → WiFi.begin）。
+// C6 无 PSRAM；UI 建完后再握手会 esp-aes OOM，表现为永远 status=6。
+void net_wifi_early();
+
 void net_begin();
 void net_tick();
 
@@ -87,6 +91,7 @@ int  net_host_count();
 bool net_host_get(int idx, PcHost *out);
 
 // 选中第 idx 台电脑，并提交 6 位码（阻塞，最多约 6 秒）
+// 只排队；真正的 HTTP claim 在 net_tick 里跑（别在 LVGL 回调里同步 POST）
 void net_pair_submit(int idx, const char *code);
 
 // 解除配对：清本地令牌，回扫描页
@@ -109,12 +114,17 @@ bool net_wifi_ap_get(int idx, WifiAp *out);
 // 用这组账号密码去连。异步：结果看 net_wifi_stage()。
 void net_wifi_apply(const char *ssid, const char *pwd);
 
-// 0=没在连  1=正在连  2=连上了  3=失败（多半密码错）
+// 0=没在连  1=正在连  2=连上了  3=失败
 int  net_wifi_stage();
 void net_wifi_stage_reset();
+// stage==3 时：1 像密码错 / 2 找不到 SSID / 3 超时或其他（别一律骂密码）
+int  net_wifi_fail_reason();
 
 // 存着账号（升级/重启后自动连）
 bool net_has_wifi();
+
+// 用 NVS 里的账号再握手一次（无 WiFi 页的 Retry）。没存账号则空操作。
+void net_wifi_retry();
 
 // ---------------------------------------------------------------------------
 // 离线时钟页：时间（NTP）+ 天气（open-meteo）

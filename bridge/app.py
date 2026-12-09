@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -48,6 +49,22 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 APP_NAME = "AgentDeck"
+
+
+def _asset_path(*parts: str) -> Path:
+    """开发态用 bridge/；打包后先 exe 旁，再 _MEIPASS（和 virtual_screen 同一套顺序）。"""
+    rel = Path(*parts)
+    cands: list[Path] = []
+    if getattr(sys, "frozen", False):
+        cands.append(Path(sys.executable).resolve().parent / rel)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cands.append(Path(meipass) / rel)
+    cands.append(HERE / rel)
+    for p in cands:
+        if p.is_file():
+            return p
+    return cands[0]
 PORT = 8788
 BASE = f"http://127.0.0.1:{PORT}"
 VERSION = "0.3.1"      # 与固件 BUDDY_FW_VERSION 同步
@@ -62,7 +79,6 @@ PAGE_LABELS = {
     "stocks": "股票",
     "quota": "额度",
     "tasks": "任务",
-    "stats": "今日",
     "devices": "设备",
 }
 
@@ -82,6 +98,21 @@ def enable_dpi_awareness() -> None:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
+
+
+def set_app_user_model_id() -> None:
+    """否则任务栏会跟 python.exe 绑在一起，一直显示软盘/蟒蛇默认图标。"""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "AgentDeck.Desktop")
+    except Exception:
+        pass
+
+
+# Win32 LoadImage 句柄要挂住，否则被回收后任务栏又变回默认图标
+_HICON_KEEP: list[int] = []
 
 
 def _open_log():
@@ -413,6 +444,7 @@ class AgentDeckApp:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         # 最小化按钮也藏托盘，别在任务栏留一个软盘图标
         root.bind("<Unmap>", self.on_unmap)
+        self._icon_photos = _apply_window_icon(root)
 
         self.mono = pick_mono(root)
         self._build()
@@ -1087,6 +1119,29 @@ class AgentDeckApp:
             pass
         self.lb_stock_msg.config(text="顺序已更新", fg=GREEN)
 
+    @staticmethod
+    def _disp_w(s: str) -> int:
+        # 等宽字体里汉字占两格；ljust 按码点算会把左栏垫太宽，涨跌幅被裁掉
+        return sum(
+            2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+            for ch in s)
+
+    @classmethod
+    def _pad_disp(cls, s: str, width: int) -> str:
+        return s + " " * max(0, width - cls._disp_w(s))
+
+    @classmethod
+    def _clip_disp(cls, s: str, width: int) -> str:
+        out = []
+        w = 0
+        for ch in s:
+            cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+            if w + cw > width:
+                break
+            out.append(ch)
+            w += cw
+        return "".join(out)
+
     def _stock_row(self, code: str,
                    quote_w: Optional[list] = None) -> tuple[str, Optional[float]]:
         """返回 (展示行, 涨跌幅)；涨跌幅给着色用（A 股红涨绿跌）。"""
@@ -1114,8 +1169,9 @@ class AgentDeckApp:
                         break
             except Exception:
                 pass
-        left = f"{code}  {name}".ljust(22)
-        return f"{left}  {price:>8}  {pct:>8}".rstrip(), pc_val
+        # 左栏按「显示宽度」对齐到 20，右贴价格+涨跌幅，避免中间空洞和尾部裁切
+        left = self._pad_disp(f"{code}  {self._clip_disp(name, 8)}", 20)
+        return f"{left}{price:>7}{pct:>8}", pc_val
 
     @staticmethod
     def _stock_pct_color(pc: Optional[float]) -> str:
@@ -1554,15 +1610,82 @@ def claim_single_instance() -> bool:
 
 
 # ---------------------------------------------------------------------------
+def _apply_window_icon(root) -> list:
+    """任务栏/标题栏换掉 Tk 默认软盘。返回 PhotoImage 列表防止被 GC 收掉。"""
+    kept: list = []
+    ico = _asset_path("assets", "app_icon.ico")
+    png = _asset_path("assets", "app_icon.png")
+    ico_s = str(ico.resolve()) if ico.is_file() else ""
+    try:
+        if ico_s:
+            root.iconbitmap(ico_s)
+    except Exception:
+        try:
+            if ico_s:
+                root.iconbitmap(default=ico_s)
+        except Exception:
+            pass
+    try:
+        from PIL import Image, ImageTk
+        if png.is_file():
+            # 多尺寸给 iconphoto：任务栏常用 32，标题栏更小
+            for s in (16, 32, 48, 256):
+                im = Image.open(png).convert("RGBA").resize(
+                    (s, s), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(im)
+                root.iconphoto(True, photo)
+                kept.append(photo)
+    except Exception:
+        pass
+    # Tk 的 iconbitmap 在部分 Win11 上不改任务栏；再走 WM_SETICON 钉死
+    if sys.platform == "win32" and ico_s:
+        try:
+            root.update_idletasks()
+            hwnd = int(root.winfo_id())
+            user32 = ctypes.windll.user32
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            ICON_SMALL, ICON_BIG = 0, 1
+
+            def _load(w: int, h: int) -> int:
+                handle = user32.LoadImageW(
+                    0, ico_s, IMAGE_ICON, w, h, LR_LOADFROMFILE)
+                if handle:
+                    _HICON_KEEP.append(handle)
+                return int(handle or 0)
+
+            small = _load(16, 16) or _load(32, 32)
+            big = _load(32, 32) or _load(256, 256) or small
+            if big:
+                user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, big)
+            if small:
+                user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small)
+        except Exception:
+            pass
+    return kept
+
+
+def _tray_image():
+    """托盘优先用设计好的 app_icon；缺文件才退回旧蓝圈，避免托盘直接挂掉。"""
+    from PIL import Image, ImageDraw
+
+    png = _asset_path("assets", "app_icon.png")
+    if png.is_file():
+        return Image.open(png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((9, 9, 55, 55), outline=(59, 130, 246, 255), width=7)
+    d.ellipse((28, 28, 36, 36), fill=(59, 130, 246, 255))
+    return img
+
+
 def start_tray(app: AgentDeckApp) -> None:
     try:
         import pystray
-        from PIL import Image, ImageDraw
 
-        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        d.ellipse((9, 9, 55, 55), outline=(59, 130, 246, 255), width=7)
-        d.ellipse((28, 28, 36, 36), fill=(59, 130, 246, 255))
+        img = _tray_image()
 
         menu = pystray.Menu(
             pystray.MenuItem("显示窗口", app.show_window, default=True),
@@ -1580,6 +1703,9 @@ def start_tray(app: AgentDeckApp) -> None:
 
 
 def main() -> int:
+    # 必须在创建任何窗口之前：否则 Win11 任务栏一直显示 python/Tk 软盘图标
+    set_app_user_model_id()
+
     if not claim_single_instance():
         print("[app] 已有实例在运行，已把它唤到前台；本进程退出", flush=True)
         return 0
@@ -1594,6 +1720,13 @@ def main() -> int:
             print("[warn] 桥接服务没起来，窗口会显示离线；看 app.log", flush=True)
 
     app = AgentDeckApp()
+    # 窗口真正映射后再钉一次，避免首次 paint 又被 Tk 默认图标盖掉
+    def _reicon() -> None:
+        app._icon_photos = _apply_window_icon(app.root)
+    try:
+        app.root.after(200, _reicon)
+    except Exception:
+        pass
     start_tray(app)
     app.root.mainloop()
     return 0

@@ -666,8 +666,6 @@ class Machine:
                    "e": r["e"], "n": r["n"], "m": r["m"][:12], "x": r["x"][:24],
                    "ag": r.get("ag", "cu")} for r in d["sessions"]],
             "qu": quota.frame(),
-            # 今日统计：四卡数字，跟列表同帧推，固件不用另开定时器。
-            "ds": day_stats.DAY.frame(),
             # 离线时钟页的天气地点。每帧都带：设备只在变化时才写 NVS，
             # 所以重复发送没有代价，而这样桥接重启/换城市都能自愈。
             "wx": {"la": WX["lat"], "lo": WX["lon"], "c": WX["city"]},
@@ -730,7 +728,11 @@ except Exception as e:
 
 # 已配对设备（Windows 上是 %APPDATA%\AgentDeck\devices.json）
 STORE = TokenStore()
-DEVLINK = DeviceLink(STORE, MACHINE.wire, MACHINE.detail)
+def _stock_chart(code: str, mode: str = "m"):
+    return stock_quotes.chart_frame(code, mode)
+
+
+DEVLINK = DeviceLink(STORE, MACHINE.wire, MACHINE.detail, _stock_chart)
 
 # PC 侧配对服务（出码 + 发现应答）。http_port 在 main 里按实际端口补上。
 PAIRHOST: pairhost.PairHost | None = None
@@ -1048,6 +1050,14 @@ class Handler(BaseHTTPRequestHandler):
             if q:
                 body["rows"] = stock_quotes.search_stocks(q)
             return self._send(200, json.dumps(body, ensure_ascii=False).encode())
+        if path == "/stocks/chart":
+            # 虚拟屏点自选预览分时/日K；真机走 want→skd，不经过这条
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            code = (qs.get("code") or [""])[0].strip()
+            mode = (qs.get("mode") or ["m"])[0].strip() or "m"
+            fr = stock_quotes.chart_frame(code, mode)
+            return self._send(200, json.dumps(fr, ensure_ascii=False).encode())
         return self._send(404, b'{"error":"not found"}')
 
     def do_POST(self):

@@ -1,7 +1,8 @@
 ﻿// AgentDeck · ESP32-C6-Touch-AMOLED-2.16
 //
 // 上电顺序（顺序错了表现为黑屏，且很难查）：
-//   1. USB CDC -> 2. Wire -> 3. PMU(开 ALDO3) -> 4. 触摸 -> 5. 屏幕 QSPI -> 6. LVGL
+//   1. USB CDC -> 2. Wire -> 3. PMU(开 ALDO3) -> 4. 触摸 -> 5. 屏幕 QSPI
+//   -> 5.5 WiFi early STA（在 DMA/LVGL 占堆之前）-> 6. LVGL
 //
 // 这块 C6 板没有独立的 LCD_RST 脚：复位就是把 AXP2101 的 ALDO3 关掉再打开。
 // 官方 Arduino 示例同样是先 Custom_PmicPortInit() 再 new DisplayPort()，
@@ -468,6 +469,11 @@ void setup() {
   }
   gfx->setBrightness(180);
   bus->writeC8D8(0x36, 0xA0);   // 面板寄存器：设定扫描方向/像素格式
+
+  // WiFi 必须赶在 DMA/LVGL 大块分配之前踢 STA。
+  // 日志实证：UI 建完再握手 → esp-aes Failed to allocate memory，永远 status=6。
+  // 这里最多黑屏等 20s，换来握手时内部堆还是整块的。
+  net_wifi_early();
 
   // LVGL 缓冲：QSPI 推屏的源地址必须在内部 RAM。
   // C6 没有 PSRAM（512KB SRAM 塞不下整屏 450KB），只能给 1/10 屏；

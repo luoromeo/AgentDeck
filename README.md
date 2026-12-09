@@ -21,13 +21,9 @@
 |---|---|---|
 | ![water](docs/screens/water.png) | ![stocks](docs/screens/stocks.png) | ![quota](docs/screens/quota-live.png) |
 
-| 任务 | 今日 | 设备 |
+| 任务 | 设备 | 设置 |
 |---|---|---|
-| ![tasks](docs/screens/tasks-list.png) | ![stats](docs/screens/stats-today.png) | ![devices](docs/screens/devices.png) |
-
-| 设置 |
-|---|
-| ![settings](docs/screens/settings.png) |
+| ![tasks](docs/screens/tasks-list.png) | ![devices](docs/screens/devices.png) | ![settings](docs/screens/settings.png) |
 
 ## 设备页面（左右滑动）
 
@@ -36,12 +32,11 @@
 | 默认 # | 页面 | 说明 |
 |---|---|---|
 | 0 | **Water** | 点一下记一杯，杯数当天累计、落 NVS；**按住约 0.7 秒清零**；到点自动滑到这一页 |
-| 1 | **Stocks** | 上证 / 深成指数 + 自选列表（价与涨跌贴右对齐） |
-| 2 | **Quota** | 三张卡：Cursor、WorkBuddy、DeepSeek Harness 的余额/已用 |
+| 1 | **Stocks** | 上证 / 深成指数 + 自选列表；点一只看分时 / 日 K（昨收为 0 轴） |
+| 2 | **Quota** | 三张卡：Cursor、WorkBuddy、DeepSeek Harness 的余额/已用（**默认 home**） |
 | 3 | **Tasks** | 会话列表，按 agent 图标区分；`Needs you` 在等确认，`Working` 在跑 |
-| 4 | **Stats** | 今日任务数 / 运行时长 / 工具调用 / 最长单次 |
-| 5 | **Devices** | 本机 WiFi、地址、电量、已连电脑名等 |
-| 6 | **Settings** | 亮度、**固件升级**、Forget WiFi / Reboot、关于（喝水间隔改在电脑「页面」Tab） |
+| 4 | **Devices** | 本机 WiFi、地址、电量、已连电脑名等 |
+| 5 | **Settings** | 亮度、**固件升级**、Forget WiFi / Reboot、关于（喝水间隔改在电脑「页面」Tab） |
 
 页序存在电脑 `%APPDATA%\AgentDeck\pages.json`，随状态帧 `st.pg` / `st.ph` 推到设备；
 设备 NVS 缓存最近一次，断网仍可按上次版式滑动。
@@ -49,9 +44,11 @@
 ## 桌面管理端
 
 ```powershell
-python bridge\app.py
+python bridge\app.py          # 开发
+bridge\pack.cmd               # 打成 dist\AgentDeck\AgentDeck.exe（含应用图标）
 ```
 
+应用图标是暖彩变形 **D**（`bridge/assets/app_icon.*`，可用 `python bridge\gen_app_icon.py` 重生成）。
 窗口是 **左屏右控**：左边点开 480×480 虚拟屏预览（Edge `--app`），右边三个 Tab 管连接、自选和页序。
 
 | 连接 | 自选 | 页面 |
@@ -92,9 +89,10 @@ docs/       设计文档（design.md）、环境配置（setup.md）、截图
 ```
 
 - `bridge/app.py` — tkinter 管理壳（左虚拟屏 + 三 Tab）+ 托盘，`python app.py` 的入口
+- `bridge/gen_app_icon.py` / `assets/app_icon.*` — 应用图标（exe / 任务栏 / 托盘）
 - `bridge/agentdeck_bridge.py` — HTTP 服务（`/state` `/pages` `/stocks` `/devices` `/pair/*`）、串口推送、推送调度
-- `bridge/pages.py` — 屏幕滑动页版式（`pages.json` → `st.pg` / `st.ph`）
-- `bridge/stock_quotes.py` — A/ETF 行情与自选配置
+- `bridge/pages.py` — 屏幕滑动页版式（`pages.json` → `st.pg` / `st.ph`；默认 home=`quota`）
+- `bridge/stock_quotes.py` — A/ETF 行情、自选配置、分时/日 K 序列
 - `bridge/water.py` — 喝水提醒间隔（`water.json` → `st.we`）；杯数仍只在设备 NVS
 - `bridge/quota.py` — 从 Cursor 本地库解 JWT 拉额度；`dsh_tasks.py` / `wb_tasks.py` — 读 DSH、WorkBuddy 会话状态
 - `bridge/virtual_screen.html` — 1:1 网页虚拟屏（改固件 UI 必须同步改它）
