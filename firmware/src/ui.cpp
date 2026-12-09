@@ -1138,7 +1138,7 @@ static lv_obj_t *build_water(lv_obj_t *parent) {
 // 页 · STOCKS（原番茄钟列）
 // ---------------------------------------------------------------------------
 // 行情只画不拉：电脑推 st.sk。
-// 左右布局：名左；价/% 同 24、按字宽紧贴成一组贴右（固定列宽会把 % 甩远）。
+// 自选：一行 flex——名左伸展，价/% 同 mix_24 紧贴跟在右侧（避免 montserrat/CJK 基线错位）。
 #define SK_IX_H     82
 #define SK_ROW_H    58
 #define SK_LIST_Y   90
@@ -1146,8 +1146,6 @@ static lv_obj_t *build_water(lv_obj_t *parent) {
 #define SK_UP       0xEF4444
 #define SK_DN       0x22C55E
 #define SK_NUM_GAP  8                   // 价与 % 间距
-#define SK_NUM_RES  250                 // 给「价+%」预留；名别压上去
-#define SK_NAME_W   (HEAD_W - SK_NUM_RES)
 
 static lv_obj_t *sk_ix_name[2], *sk_ix_price[2], *sk_ix_pct[2];
 static lv_obj_t *sk_stale_lb, *sk_empty, *sk_list;
@@ -1225,15 +1223,6 @@ static void stocks_paint(const Buddy *m) {
     uint32_t col = sk_pct_col(r->pct);
     lv_obj_set_style_text_color(sk_r_price[i], lv_color_hex(col), 0);
     lv_obj_set_style_text_color(sk_r_pct[i], lv_color_hex(col), 0);
-    // 整组贴右：先量 % 宽贴右缘，再把价贴到 % 左侧 8px
-    lv_point_t psz, csz;
-    lv_txt_get_size(&psz, pb, &lv_font_montserrat_24, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    lv_txt_get_size(&csz, cb, font_mix_24(), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    int pct_x = HEAD_W - csz.x;
-    int price_x = pct_x - SK_NUM_GAP - psz.x;
-    if (price_x < SK_NAME_W + 4) price_x = SK_NAME_W + 4;
-    lv_obj_set_x(sk_r_pct[i], pct_x);
-    lv_obj_set_x(sk_r_price[i], price_x);
   }
   if (n == 0) show(sk_empty, true);
 }
@@ -1290,24 +1279,28 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     lv_obj_set_style_bg_opa(sk_row[i], LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(sk_row[i], 0, 0);
     lv_obj_set_style_pad_all(sk_row[i], 0, 0);
+    lv_obj_set_style_pad_column(sk_row[i], SK_NUM_GAP, 0);
     lv_obj_clear_flag(sk_row[i], LV_OBJ_FLAG_SCROLLABLE);
+    // 同行垂直居中：名 / 价 / % 基线不再各算各的
+    lv_obj_set_flex_flow(sk_row[i], LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(sk_row[i], LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    // 单行左右：名左 |「价 %」紧贴成组贴右；x 在 paint 里按字宽算
-    sk_r_name[i] = mk_label(sk_row[i], font_mix_24(), C_TEXT, "", 0, 14);
-    lv_obj_set_width(sk_r_name[i], SK_NAME_W);
+    sk_r_name[i] = mk_label(sk_row[i], font_mix_24(), C_TEXT, "", 0, 0);
+    lv_obj_set_flex_grow(sk_r_name[i], 1);
+    lv_obj_set_width(sk_r_name[i], 10);   // grow 会拉满剩余宽；初值只是占位
     lv_label_set_long_mode(sk_r_name[i], LV_LABEL_LONG_DOT);
 
     sk_r_code[i] = mk_label(sk_row[i], font_mix_14(), C_MUTED, "", 0, 0);
-    show(sk_r_code[i], false);
+    show(sk_r_code[i], false);            // 不进 flex 可视流
 
-    sk_r_price[i] = mk_label(sk_row[i], &lv_font_montserrat_24, C_TEXT, "",
-                             SK_NAME_W + 4, 14);
-    lv_obj_set_width(sk_r_price[i], 140);
+    // 价也用 mix_24：和名/% 同一套度量，数字仍走 Montserrat 主字模
+    sk_r_price[i] = mk_label(sk_row[i], font_mix_24(), C_TEXT, "", 0, 0);
+    lv_obj_set_width(sk_r_price[i], LV_SIZE_CONTENT);
     lv_label_set_long_mode(sk_r_price[i], LV_LABEL_LONG_CLIP);
 
-    sk_r_pct[i] = mk_label(sk_row[i], font_mix_24(), C_DIM, "",
-                           HEAD_W - 110, 14);
-    lv_obj_set_width(sk_r_pct[i], 120);
+    sk_r_pct[i] = mk_label(sk_row[i], font_mix_24(), C_DIM, "", 0, 0);
+    lv_obj_set_width(sk_r_pct[i], LV_SIZE_CONTENT);
 
     show(sk_row[i], false);
   }
