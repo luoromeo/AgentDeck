@@ -2251,8 +2251,7 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_set_style_pad_all(s, 0, LV_PART_KNOB);
   lv_obj_add_event_cb(s, bright_evt, LV_EVENT_VALUE_CHANGED, nullptr);
 
-  // 喝水提醒：整行可点，点一下在 30 / 45 / 60 / off 之间切（设备上没有下拉框，
-  // 循环切换是最省事也最不会点错的控件）
+  // 喝水间隔只读：编辑入口在桌面应用，SETTINGS 再循环切换会形成双真相。
   lv_obj_t *wrow = lv_obj_create(p);
   lv_obj_set_size(wrow, 396, 30);
   lv_obj_set_pos(wrow, 42, 80);
@@ -2260,13 +2259,11 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_set_style_border_width(wrow, 0, 0);
   lv_obj_set_style_pad_all(wrow, 0, 0);
   lv_obj_clear_flag(wrow, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(wrow, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_add_event_cb(wrow, water_cycle_cb, LV_EVENT_CLICKED, NULL);
 
   mk_label(wrow, font_mix_18(), C_DIM, "Water", 0, 5);
   wt_row_lb = lv_label_create(wrow);
   lv_obj_set_style_text_font(wt_row_lb, font_mix_18(), 0);
-  lv_obj_set_style_text_color(wt_row_lb, lv_color_hex(C_TEXT), 0);
+  lv_obj_set_style_text_color(wt_row_lb, lv_color_hex(C_DIM), 0);
   lv_obj_set_width(wt_row_lb, 196);
   lv_obj_set_style_text_align(wt_row_lb, LV_TEXT_ALIGN_RIGHT, 0);
   lv_obj_set_pos(wt_row_lb, 200, 5);
