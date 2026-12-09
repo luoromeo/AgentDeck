@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 
 // 屏上一屏最多放 4 个会话，多出来的折成 "+N"
 #define BUDDY_MAX_SESSIONS 4
@@ -67,6 +68,18 @@ struct Quota {
   int8_t   pct;
 };
 
+// 股票行：price/pct 用 NAN 表示缺行情（全失败或该码拉不到），UI 画成 "—"
+#define BUDDY_MAX_STOCKS  24
+#define BUDDY_SCODE_LEN   12
+#define BUDDY_SNAME_LEN   16
+
+struct StockRow {
+  char  code[BUDDY_SCODE_LEN];
+  char  name[BUDDY_SNAME_LEN];
+  float price;
+  float pct;
+};
+
 struct Buddy {
   Session  s[BUDDY_MAX_SESSIONS];
   uint8_t  total;     // 实际会话数（可能大于显示数）
@@ -113,6 +126,13 @@ struct Buddy {
   uint32_t day_secs;
   uint16_t day_tools;
   uint32_t day_longest;
+
+  // 股票页：sk_on=false 表示桥接还没带过 sk（旧固件/冷启动），别画假数。
+  bool     sk_on;
+  bool     sk_stale;
+  StockRow sk_ix[2];
+  uint8_t  sk_wn;
+  StockRow sk_w[BUDDY_MAX_STOCKS];
 };
 
 inline uint8_t state_from(const char *v) {
