@@ -42,9 +42,17 @@ def config_path() -> Path:
 
 
 def validate_code(code: str) -> str:
+    """接受 sh600519 / sz000001；纯 6 位按沪深规则自动补前缀（6→sh，0/3→sz）。"""
     c = (code or "").strip().lower()
+    if re.fullmatch(r"\d{6}", c):
+        if c[0] in ("0", "3"):
+            c = "sz" + c
+        elif c[0] == "6":
+            c = "sh" + c
+        else:
+            raise ValueError("6 位代码无法判断市场，请写成 sh/sz + 6 位")
     if not CODE_RE.match(c):
-        raise ValueError("code must look like sh600519 / sz000001")
+        raise ValueError("代码格式：sh600519 / sz000001，或直接填 6 位")
     return c
 
 
