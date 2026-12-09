@@ -72,12 +72,26 @@ struct Quota {
 #define BUDDY_MAX_STOCKS  24
 #define BUDDY_SCODE_LEN   12
 #define BUDDY_SNAME_LEN   16
+// 分时抽稀上限 / 日K 根数：跟桥接 CHART_* 对齐，别把 ArduinoJson 堆顶爆
+#define BUDDY_SKD_PTS     120
+#define BUDDY_SKD_BARS    24
+#define BUDDY_SKD_ERR_LEN 24
 
 struct StockRow {
   char  code[BUDDY_SCODE_LEN];
   char  name[BUDDY_SNAME_LEN];
   float price;
   float pct;
+};
+
+struct SkdPoint {
+  int16_t t;   // hhmm
+  float   p;
+};
+
+struct SkdBar {
+  float    o, h, l, c;
+  uint32_t t;   // YYYYMMDD，日K 横轴刻度用；0=未知
 };
 
 struct Buddy {
@@ -120,19 +134,27 @@ struct Buddy {
   uint16_t d_step;
   uint32_t d_elapsed;
 
-  // 今日统计（桥接自然日累加，跨天清零）。day_on=false 表示还没收到过。
-  bool     day_on;
-  uint16_t day_tasks;
-  uint32_t day_secs;
-  uint16_t day_tools;
-  uint32_t day_longest;
-
   // 股票页：sk_on=false 表示桥接还没带过 sk（旧固件/冷启动），别画假数。
   bool     sk_on;
   bool     sk_stale;
   StockRow sk_ix[2];
   uint8_t  sk_wn;
   StockRow sk_w[BUDDY_MAX_STOCKS];
+
+  // 自选分时/日K：点开才有（skd 帧）。skd_seq 每帧 +1，UI 靠它重画。
+  bool     skd_on;
+  uint16_t skd_seq;
+  char     skd_code[BUDDY_SCODE_LEN];
+  char     skd_name[BUDDY_SNAME_LEN];
+  float    skd_price;
+  float    skd_pct;
+  float    skd_prev;   // 昨收；分时 0 轴。NAN=未知
+  char     skd_mode;   // 'm' / 'k'
+  char     skd_err[BUDDY_SKD_ERR_LEN];
+  uint16_t skd_pn;
+  SkdPoint skd_pts[BUDDY_SKD_PTS];
+  uint8_t  skd_bn;
+  SkdBar   skd_bars[BUDDY_SKD_BARS];
 };
 
 inline uint8_t state_from(const char *v) {

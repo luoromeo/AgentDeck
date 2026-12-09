@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 # 可配置应用功能页（SETTINGS 不在此列，固件钉尾）
-APP_PAGES = ("water", "stocks", "quota", "tasks", "stats", "devices")
+# stats（今日统计）已下线：屏上几乎不看，还占固件 LVGL 堆
+APP_PAGES = ("water", "stocks", "quota", "tasks", "devices")
 DEFAULT_PAGES = list(APP_PAGES)
 DEFAULT_HOME = "quota"
 

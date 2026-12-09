@@ -2,8 +2,9 @@
 //
 // 形态：一块固件，不是桌面 + 应用。所以没有 launcher、没有图标、没有返回键。
 //
-//   未配对   -> 全屏就是配对码，只有这一屏
-//   配对成功 -> 进 Quota（各家额度），左右滑动切 Quota / Tasks / Devices / Settings
+//   未配对   -> 全屏就是配对页（可 WiFi setup）
+//   已配对无网 -> 全屏 No WiFi（Retry / Change WiFi），不进功能页
+//   已配对有网 -> Quota 等滑动页
 //
 // 用 tileview 而不是多个 screen：左右滑动切换是这块圆角方屏最自然的交互，
 // 而且 tileview 只有一个 screen，省 LVGL 内存池（DMA 帧缓冲已占了 184KB 内部 RAM）。
@@ -36,8 +37,10 @@ static lv_obj_t *scr;
 static lv_obj_t *tv;                    // 已配对后的滑动页
 static lv_obj_t *tiles[UI_V_COUNT];
 static lv_obj_t *pan_pair;              // 未配对时的全屏配对页
+static lv_obj_t *pan_nowifi;            // 已配对但没网：挡住功能页
 static lv_obj_t *page_hold;             // 被关掉的应用页挂这里，不进滑动序列
 static lv_obj_t *dot_box[UI_V_COUNT];   // 每页页脚点容器，版式变了要重画
+static void ui_shell_nowifi(void);      // 定义在配网段；layout / ui_go 都要先声明
 
 // 可见滑动序列 = 应用页（电脑序）+ SETTINGS 钉尾。UI_V_* 是内容身份，列号运行时算。
 static uint8_t lay_pages[UI_V_COUNT - 1];
@@ -181,7 +184,7 @@ static void layout_save_nvs(void) {
 static void layout_default(void) {
   // 与今日写死顺序一致，SETTINGS 钉尾。
   static const uint8_t def[] = {
-    UI_V_WATER, UI_V_STOCKS, UI_V_QUOTA, UI_V_TASKS, UI_V_STATS, UI_V_DEVICES
+    UI_V_WATER, UI_V_STOCKS, UI_V_QUOTA, UI_V_TASKS, UI_V_DEVICES
   };
   lay_n = sizeof(def);
   memcpy(lay_pages, def, lay_n);
@@ -217,10 +220,16 @@ static void layout_remap(bool go_home) {
   }
   dots_paint_all();
   if (go_home) {
-    int v = layout_resolve(lay_home);
-    show(pan_pair, false);
-    show(tv, true);
-    if (tiles[v]) lv_obj_set_tile(tv, tiles[v], LV_ANIM_OFF);
+    // 没 STA 时绝不能露出功能页（与 ui_go 同一条门禁）
+    if (net_info() && !net_info()->sta && net_info()->paired) {
+      ui_shell_nowifi();
+    } else {
+      int v = layout_resolve(lay_home);
+      show(pan_nowifi, false);
+      show(pan_pair, false);
+      show(tv, true);
+      if (tiles[v]) lv_obj_set_tile(tv, tiles[v], LV_ANIM_OFF);
+    }
   }
 }
 
@@ -462,6 +471,9 @@ static uint32_t ident_col(const char *name) {
 // 详情页 = 迷你 console：一行一条过程日志，最新在下，可上下滑。
 // FAIL/ERROR 行红色。点一下先本地打开；WiFi 回 dt 再换成完整日志。
 static lv_obj_t *pan_detail;
+static lv_obj_t *pan_skd;           // 自选分时/日K；与 pan_detail 互斥
+static bool skd_open = false;
+static void skd_close(void);
 static lv_obj_t *dt_label, *dt_meta, *dt_scroll, *dt_foot;
 static lv_obj_t *dt_line[BUDDY_DETAIL_LOG_N];
 static uint16_t dt_seen_seq;
@@ -470,7 +482,10 @@ static char dt_view_sid[BUDDY_SID_LEN];
 static uint32_t dt_opened_at;
 
 static const Buddy *g_m;
-static char g_want[BUDDY_SID_LEN];
+// want：会话详情(d+sid) 或自选图(sk+code+m/k)；一次只挂一种，后写覆盖先写。
+static char g_want_kind[4];
+static char g_want_id[16];
+static char g_want_mode[4];
 static bool g_want_on;
 static uint32_t s_serial_at;
 
@@ -545,6 +560,7 @@ static void detail_paint(const char *label, const char *body,
 
 static void open_detail_local(const Session *s) {
   if (!s) return;
+  if (skd_open) skd_close();
   snprintf(dt_view_sid, sizeof(dt_view_sid), "%s", s->sid);
   dt_open = true;
   char line[160];
@@ -560,15 +576,28 @@ static void open_detail_local(const Session *s) {
 }
 
 static void want_detail(const char *sid) {
-  if (sid && sid[0]) {
-    snprintf(g_want, sizeof(g_want), "%s", sid);
-    g_want_on = true;
-  }
+  if (!sid || !sid[0]) return;
+  snprintf(g_want_kind, sizeof(g_want_kind), "d");
+  snprintf(g_want_id, sizeof(g_want_id), "%s", sid);
+  g_want_mode[0] = 0;
+  g_want_on = true;
 }
 
-bool ui_take_want(char *sid, unsigned n) {
-  if (!g_want_on || !sid || n == 0) return false;
-  snprintf(sid, n, "%s", g_want);
+static void want_stock(const char *code, char mode) {
+  if (!code || !code[0]) return;
+  snprintf(g_want_kind, sizeof(g_want_kind), "sk");
+  snprintf(g_want_id, sizeof(g_want_id), "%s", code);
+  snprintf(g_want_mode, sizeof(g_want_mode), "%c",
+           (mode == 'k' || mode == 'K') ? 'k' : 'm');
+  g_want_on = true;
+}
+
+bool ui_take_want(char *kind, unsigned kn, char *id, unsigned in,
+                  char *mode, unsigned mn) {
+  if (!g_want_on || !kind || kn == 0 || !id || in == 0) return false;
+  snprintf(kind, kn, "%s", g_want_kind);
+  snprintf(id, in, "%s", g_want_id);
+  if (mode && mn) snprintf(mode, mn, "%s", g_want_mode);
   g_want_on = false;
   return true;
 }
@@ -927,7 +956,7 @@ static void clock_fill(const Buddy *m) {
 
 static void clock_tick(const Buddy *m) {
   if (!pan_clock) return;
-  bool want = clock_wanted(m) && !dt_open;
+  bool want = clock_wanted(m) && !dt_open && !skd_open;
   if (want) {
     ck_latched = true;
     clock_fill(m);
@@ -1312,6 +1341,8 @@ static lv_obj_t *sk_row[BUDDY_MAX_STOCKS];
 static lv_obj_t *sk_r_name[BUDDY_MAX_STOCKS], *sk_r_code[BUDDY_MAX_STOCKS];
 static lv_obj_t *sk_r_price[BUDDY_MAX_STOCKS], *sk_r_pct[BUDDY_MAX_STOCKS];
 
+static void sk_row_evt(lv_event_t *e);  // 定义在覆盖层一段；建行时就要挂
+
 static uint32_t sk_pct_col(float pct) {
   if (isnan(pct)) return C_DIM;
   if (pct > 0.0005f) return SK_UP;
@@ -1469,7 +1500,420 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
   lv_obj_set_width(sk_empty, HEAD_W);
   lv_obj_set_style_text_align(sk_empty, LV_TEXT_ALIGN_CENTER, 0);
 
+  for (int i = 0; i < BUDDY_MAX_STOCKS; i++) {
+    lv_obj_add_flag(sk_row[i], LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(sk_row[i], sk_row_evt, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+
   mk_dots(p, UI_V_STOCKS);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// 自选分时 / 日K 覆盖层（点开再拉 skd，对齐任务详情 want）
+// ---------------------------------------------------------------------------
+static lv_obj_t *skd_name_lb, *skd_price_lb, *skd_pct_lb;
+static lv_obj_t *skd_tab_m, *skd_tab_k, *skd_chart, *skd_msg;
+static char skd_code_open[BUDDY_SCODE_LEN];
+static char skd_mode_open = 'm';
+static uint16_t skd_seq_seen = 0;
+static uint16_t skd_draw_pn = 0;
+static SkdPoint skd_draw_pts[BUDDY_SKD_PTS];
+static uint8_t skd_draw_bn = 0;
+static SkdBar skd_draw_bars[BUDDY_SKD_BARS];
+static char skd_draw_mode = 'm';
+static float skd_draw_prev = NAN;   // 昨收；分时 0 轴
+
+static void skd_tab_paint() {
+  if (!skd_tab_m || !skd_tab_k) return;
+  bool m = (skd_mode_open != 'k');
+  lv_obj_set_style_text_color(skd_tab_m, lv_color_hex(m ? C_TEXT : C_MUTED), 0);
+  lv_obj_set_style_text_color(skd_tab_k, lv_color_hex(m ? C_MUTED : C_TEXT), 0);
+  lv_obj_set_style_border_side(skd_tab_m, m ? LV_BORDER_SIDE_BOTTOM : LV_BORDER_SIDE_NONE, 0);
+  lv_obj_set_style_border_side(skd_tab_k, m ? LV_BORDER_SIDE_NONE : LV_BORDER_SIDE_BOTTOM, 0);
+}
+
+static void skd_set_msg(const char *s) {
+  if (!skd_msg) return;
+  lv_label_set_text(skd_msg, s && s[0] ? s : "");
+  show(skd_msg, s && s[0]);
+}
+
+static void skd_header(const char *name, float price, float pct) {
+  if (skd_name_lb) lv_label_set_text(skd_name_lb, (name && name[0]) ? name : "—");
+  char pb[24], cb[24];
+  sk_fmt_price(pb, sizeof(pb), price);
+  sk_fmt_pct(cb, sizeof(cb), pct);
+  if (skd_price_lb) lv_label_set_text(skd_price_lb, pb);
+  if (skd_pct_lb) {
+    lv_label_set_text(skd_pct_lb, cb);
+    lv_obj_set_style_text_color(skd_pct_lb, lv_color_hex(sk_pct_col(pct)), 0);
+  }
+}
+
+static void skd_close() {
+  skd_open = false;
+  skd_code_open[0] = 0;
+  if (pan_skd) show(pan_skd, false);
+}
+
+static void skd_request(char mode) {
+  skd_mode_open = (mode == 'k') ? 'k' : 'm';
+  skd_tab_paint();
+  skd_set_msg("…");
+  skd_draw_pn = 0;
+  skd_draw_bn = 0;
+  skd_draw_prev = NAN;
+  if (skd_chart) lv_obj_invalidate(skd_chart);
+  want_stock(skd_code_open, skd_mode_open);
+}
+
+static void skd_open_row(int idx) {
+  if (!g_m || idx < 0 || idx >= g_m->sk_wn) return;
+  const StockRow *r = &g_m->sk_w[idx];
+  if (!r->code[0]) return;
+  // 详情互斥：两层都在 layer_top，别叠着
+  if (dt_open) {
+    dt_open = false;
+    if (pan_detail) show(pan_detail, false);
+  }
+  snprintf(skd_code_open, sizeof(skd_code_open), "%s", r->code);
+  skd_open = true;
+  skd_seq_seen = 0;
+  skd_header(r->name[0] ? r->name : r->code, r->price, r->pct);
+  if (pan_skd) {
+    lv_obj_move_foreground(pan_skd);
+    show(pan_skd, true);
+  }
+  skd_request('m');
+}
+
+static void sk_row_evt(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  skd_open_row(i);
+}
+
+static void skd_close_cb(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  // 点到子控件（Tab/图）别关；只有点到面板自己才关
+  if (lv_event_get_target(e) != lv_event_get_current_target(e)) return;
+  skd_close();
+}
+
+static void skd_tab_evt(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  char mode = (char)(uintptr_t)lv_event_get_user_data(e);
+  if (!skd_open || !skd_code_open[0]) return;
+  if (mode == skd_mode_open) return;
+  skd_request(mode);
+}
+
+// 同花顺惯用：分时以昨收为数据零值、左右对称；现价线白色（别用绿，A 股绿=跌）。
+// 日K 仍红涨绿跌蜡烛；两边都画价格刻度 + 时间/日期轴。
+static void skd_dash_h(lv_draw_ctx_t *ctx, int x1, int x2, int y, uint32_t col) {
+  lv_draw_line_dsc_t ld;
+  lv_draw_line_dsc_init(&ld);
+  ld.color = lv_color_hex(col);
+  ld.width = 1;
+  ld.opa = LV_OPA_60;
+  for (int x = x1; x < x2; x += 8) {
+    lv_point_t p1 = { (lv_coord_t)x, (lv_coord_t)y };
+    lv_point_t p2 = { (lv_coord_t)((x + 4 < x2) ? x + 4 : x2), (lv_coord_t)y };
+    lv_draw_line(ctx, &ld, &p1, &p2);
+  }
+}
+
+// col：价签用亮色（C_ACC），时间轴仍灰，黑底上灰价签太费眼
+static void skd_label(lv_draw_ctx_t *ctx, int x, int y, const char *s, bool right,
+                      uint32_t col) {
+  if (!s || !s[0]) return;
+  lv_draw_label_dsc_t dsc;
+  lv_draw_label_dsc_init(&dsc);
+  dsc.color = lv_color_hex(col);
+  dsc.font = &lv_font_montserrat_12;
+  dsc.align = right ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_LEFT;
+  lv_point_t sz;
+  lv_txt_get_size(&sz, s, dsc.font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  lv_area_t ta;
+  if (right) {
+    ta.x1 = (lv_coord_t)(x - sz.x);
+    ta.x2 = (lv_coord_t)x;
+  } else {
+    ta.x1 = (lv_coord_t)x;
+    ta.x2 = (lv_coord_t)(x + sz.x);
+  }
+  ta.y1 = (lv_coord_t)(y - sz.y / 2);
+  ta.y2 = (lv_coord_t)(ta.y1 + sz.y);
+  lv_draw_label(ctx, &dsc, &ta, s, NULL);
+}
+
+static void skd_fmt_px(char *b, size_t n, float v) {
+  if (v >= 1000.f || v <= -1000.f) snprintf(b, n, "%.0f", (double)v);
+  else if (v >= 100.f || v <= -100.f) snprintf(b, n, "%.1f", (double)v);
+  else snprintf(b, n, "%.2f", (double)v);
+}
+
+static void skd_fmt_hhmm(char *b, size_t n, int t) {
+  if (t < 0) t = 0;
+  snprintf(b, n, "%02d:%02d", t / 100, t % 100);
+}
+
+static void skd_fmt_md(char *b, size_t n, uint32_t ymd) {
+  if (ymd < 10000101u) { b[0] = 0; return; }
+  unsigned m = (ymd / 100) % 100, d = ymd % 100;
+  snprintf(b, n, "%u-%02u", m, d);
+}
+
+static int skd_y_of(int py2, int ph, float price, float lo, float span) {
+  return py2 - (int)((price - lo) / span * (ph - 1));
+}
+
+static void skd_chart_draw(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
+  lv_obj_t *obj = lv_event_get_target(e);
+  lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+  if (!obj || !ctx) return;
+  lv_area_t a;
+  lv_obj_get_coords(obj, &a);
+  int W = a.x2 - a.x1 + 1;
+  int H = a.y2 - a.y1 + 1;
+  if (W < 40 || H < 40) return;
+
+  const int pad_l = 50, pad_r = 10, pad_t = 10, pad_b = 22;
+  int px1 = a.x1 + pad_l, px2 = a.x2 - pad_r;
+  int py1 = a.y1 + pad_t, py2 = a.y2 - pad_b;
+  int pw = px2 - px1, ph = py2 - py1;
+  if (pw < 20 || ph < 20) return;
+  (void)py1;
+
+  if (skd_draw_mode != 'k' && skd_draw_pn >= 2) {
+    float lo = skd_draw_pts[0].p, hi = skd_draw_pts[0].p;
+    for (uint16_t i = 1; i < skd_draw_pn; i++) {
+      if (skd_draw_pts[i].p < lo) lo = skd_draw_pts[i].p;
+      if (skd_draw_pts[i].p > hi) hi = skd_draw_pts[i].p;
+    }
+    float prev = skd_draw_prev;
+    if (!(prev > 0.f)) prev = skd_draw_pts[0].p;  // 无昨收时用首点顶上
+    if (!(prev > 0.f)) prev = (lo + hi) * 0.5f;
+    // 以昨收为中心对称扩展（同花顺：数据零值向两边）
+    float amp = hi - prev;
+    if (prev - lo > amp) amp = prev - lo;
+    if (amp < 0.01f) amp = 0.01f;
+    amp *= 1.08f;
+    lo = prev - amp;
+    hi = prev + amp;
+    float span = hi - lo;
+
+    // 分时配色（同花顺习惯）：0 轴白；轴上金额红、轴下绿；时间白
+    skd_dash_h(ctx, px1, px2, skd_y_of(py2, ph, hi, lo, span), 0x374151);
+    skd_dash_h(ctx, px1, px2, skd_y_of(py2, ph, lo, lo, span), 0x374151);
+    {
+      // 0 轴加粗一点：虚线密度更高 + 不透明白，远看也找得到
+      int y0 = skd_y_of(py2, ph, prev, lo, span);
+      lv_draw_line_dsc_t zd;
+      lv_draw_line_dsc_init(&zd);
+      zd.color = lv_color_hex(C_TEXT);
+      zd.width = 2;
+      zd.opa = LV_OPA_COVER;
+      for (int x = px1; x < px2; x += 10) {
+        lv_point_t a0 = { (lv_coord_t)x, (lv_coord_t)y0 };
+        lv_point_t a1 = { (lv_coord_t)((x + 6 < px2) ? x + 6 : px2), (lv_coord_t)y0 };
+        lv_draw_line(ctx, &zd, &a0, &a1);
+      }
+    }
+
+    char lb[16];
+    skd_fmt_px(lb, sizeof(lb), hi);
+    skd_label(ctx, px1 - 4, skd_y_of(py2, ph, hi, lo, span), lb, true, SK_UP);
+    skd_fmt_px(lb, sizeof(lb), prev);
+    skd_label(ctx, px1 - 4, skd_y_of(py2, ph, prev, lo, span), lb, true, C_TEXT);
+    skd_fmt_px(lb, sizeof(lb), lo);
+    skd_label(ctx, px1 - 4, skd_y_of(py2, ph, lo, lo, span), lb, true, SK_DN);
+
+    skd_fmt_hhmm(lb, sizeof(lb), 930);
+    skd_label(ctx, px1, py2 + 10, lb, false, C_TEXT);
+    skd_fmt_hhmm(lb, sizeof(lb), 1130);
+    skd_label(ctx, px1 + pw / 2, py2 + 10, lb, true, C_TEXT);
+    skd_fmt_hhmm(lb, sizeof(lb), 1500);
+    skd_label(ctx, px2, py2 + 10, lb, true, C_TEXT);
+
+    // 现价线固定白：避免绿线被当成「跌了」
+    lv_draw_line_dsc_t ld;
+    lv_draw_line_dsc_init(&ld);
+    ld.color = lv_color_hex(C_TEXT);
+    ld.width = 2;
+    ld.round_end = 1;
+    ld.round_start = 1;
+    for (uint16_t i = 1; i < skd_draw_pn; i++) {
+      lv_point_t p1, p2;
+      p1.x = (lv_coord_t)(px1 + (int32_t)(i - 1) * (pw - 1) / (skd_draw_pn - 1));
+      p2.x = (lv_coord_t)(px1 + (int32_t)i * (pw - 1) / (skd_draw_pn - 1));
+      p1.y = (lv_coord_t)skd_y_of(py2, ph, skd_draw_pts[i - 1].p, lo, span);
+      p2.y = (lv_coord_t)skd_y_of(py2, ph, skd_draw_pts[i].p, lo, span);
+      lv_draw_line(ctx, &ld, &p1, &p2);
+    }
+    return;
+  }
+
+  if (skd_draw_mode == 'k' && skd_draw_bn >= 1) {
+    float lo = skd_draw_bars[0].l, hi = skd_draw_bars[0].h;
+    for (uint8_t i = 1; i < skd_draw_bn; i++) {
+      if (skd_draw_bars[i].l < lo) lo = skd_draw_bars[i].l;
+      if (skd_draw_bars[i].h > hi) hi = skd_draw_bars[i].h;
+    }
+    float span = hi - lo;
+    if (span < 0.01f) span = 0.01f;
+    float pad = span * 0.08f;
+    lo -= pad; hi += pad; span = hi - lo;
+    float mid = (lo + hi) * 0.5f;
+
+    skd_dash_h(ctx, px1, px2, skd_y_of(py2, ph, hi, lo, span), 0x374151);
+    skd_dash_h(ctx, px1, px2, skd_y_of(py2, ph, mid, lo, span), 0x374151);
+    skd_dash_h(ctx, px1, px2, skd_y_of(py2, ph, lo, lo, span), 0x374151);
+
+    char lb[16];
+    skd_fmt_px(lb, sizeof(lb), hi);
+    skd_label(ctx, px1 - 4, skd_y_of(py2, ph, hi, lo, span), lb, true, C_TEXT);
+    skd_fmt_px(lb, sizeof(lb), mid);
+    skd_label(ctx, px1 - 4, skd_y_of(py2, ph, mid, lo, span), lb, true, C_TEXT);
+    skd_fmt_px(lb, sizeof(lb), lo);
+    skd_label(ctx, px1 - 4, skd_y_of(py2, ph, lo, lo, span), lb, true, C_TEXT);
+
+    int n = skd_draw_bn;
+    int slot = pw / n;
+    if (slot < 3) slot = 3;
+    int body_w = slot > 6 ? slot - 3 : 1;
+    for (uint8_t i = 0; i < skd_draw_bn; i++) {
+      const SkdBar *b = &skd_draw_bars[i];
+      int cx = px1 + i * slot + slot / 2;
+      int y_h = skd_y_of(py2, ph, b->h, lo, span);
+      int y_l = skd_y_of(py2, ph, b->l, lo, span);
+      int y_o = skd_y_of(py2, ph, b->o, lo, span);
+      int y_c = skd_y_of(py2, ph, b->c, lo, span);
+      uint32_t col = (b->c >= b->o) ? SK_UP : SK_DN;
+      lv_draw_line_dsc_t ld;
+      lv_draw_line_dsc_init(&ld);
+      ld.color = lv_color_hex(col);
+      ld.width = 1;
+      lv_point_t w1 = { (lv_coord_t)cx, (lv_coord_t)y_h };
+      lv_point_t w2 = { (lv_coord_t)cx, (lv_coord_t)y_l };
+      lv_draw_line(ctx, &ld, &w1, &w2);
+      lv_draw_rect_dsc_t rd;
+      lv_draw_rect_dsc_init(&rd);
+      rd.bg_color = lv_color_hex(col);
+      rd.bg_opa = LV_OPA_COVER;
+      rd.border_width = 0;
+      int top = y_o < y_c ? y_o : y_c;
+      int bot = y_o > y_c ? y_o : y_c;
+      if (bot - top < 1) bot = top + 1;
+      lv_area_t body = {
+        (lv_coord_t)(cx - body_w / 2), (lv_coord_t)top,
+        (lv_coord_t)(cx + body_w / 2), (lv_coord_t)bot
+      };
+      lv_draw_rect(ctx, &rd, &body);
+    }
+
+    skd_fmt_md(lb, sizeof(lb), skd_draw_bars[0].t);
+    if (lb[0]) skd_label(ctx, px1, py2 + 10, lb, false, C_TEXT);
+    skd_fmt_md(lb, sizeof(lb), skd_draw_bars[n / 2].t);
+    if (lb[0]) skd_label(ctx, px1 + pw / 2, py2 + 10, lb, true, C_TEXT);
+    skd_fmt_md(lb, sizeof(lb), skd_draw_bars[n - 1].t);
+    if (lb[0]) skd_label(ctx, px2, py2 + 10, lb, true, C_TEXT);
+  }
+}
+
+static void skd_apply(const Buddy *m) {
+  if (!skd_open || !m) return;
+  // 头：列表同代码刷新时也跟一下价
+  for (uint8_t i = 0; i < m->sk_wn; i++) {
+    if (!strcmp(m->sk_w[i].code, skd_code_open)) {
+      skd_header(m->sk_w[i].name, m->sk_w[i].price, m->sk_w[i].pct);
+      break;
+    }
+  }
+  if (!m->skd_on || m->skd_seq == skd_seq_seen) return;
+  // 防串股：迟到的别的代码帧丢掉
+  if (strcmp(m->skd_code, skd_code_open) != 0) return;
+  skd_seq_seen = m->skd_seq;
+  if (m->skd_name[0])
+    skd_header(m->skd_name, m->skd_price, m->skd_pct);
+  else
+    skd_header(skd_code_open, m->skd_price, m->skd_pct);
+  skd_draw_mode = m->skd_mode ? m->skd_mode : skd_mode_open;
+  skd_mode_open = skd_draw_mode;
+  skd_tab_paint();
+  skd_draw_prev = m->skd_prev;
+  skd_draw_pn = m->skd_pn;
+  if (skd_draw_pn > BUDDY_SKD_PTS) skd_draw_pn = BUDDY_SKD_PTS;
+  memcpy(skd_draw_pts, m->skd_pts, sizeof(SkdPoint) * skd_draw_pn);
+  skd_draw_bn = m->skd_bn;
+  if (skd_draw_bn > BUDDY_SKD_BARS) skd_draw_bn = BUDDY_SKD_BARS;
+  memcpy(skd_draw_bars, m->skd_bars, sizeof(SkdBar) * skd_draw_bn);
+  if (m->skd_err[0]) skd_set_msg(m->skd_err);
+  else if (skd_draw_mode == 'k' ? skd_draw_bn == 0 : skd_draw_pn < 2)
+    skd_set_msg("no data");
+  else
+    skd_set_msg("");
+  if (skd_chart) lv_obj_invalidate(skd_chart);
+}
+
+static lv_obj_t *build_skd() {
+  lv_obj_t *p = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(p, 480, 480);
+  lv_obj_set_style_bg_color(p, lv_color_hex(C_BG), 0);
+  lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(p, 0, 0);
+  lv_obj_set_style_pad_all(p, 0, 0);
+  lv_obj_set_style_radius(p, 0, 0);
+  lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(p, skd_close_cb, LV_EVENT_CLICKED, NULL);
+  show(p, false);
+
+  // 单行头：名弹性，价/% 贴右 —— 图区尽量大
+  skd_name_lb = mk_label(p, font_mix_18(), C_TEXT, "", 34, 18);
+  lv_obj_set_width(skd_name_lb, 220);
+  lv_label_set_long_mode(skd_name_lb, LV_LABEL_LONG_DOT);
+  skd_price_lb = mk_label(p, &lv_font_montserrat_18, C_TEXT, "-", 260, 18);
+  lv_obj_set_width(skd_price_lb, 100);
+  lv_obj_set_style_text_align(skd_price_lb, LV_TEXT_ALIGN_RIGHT, 0);
+  skd_pct_lb = mk_label(p, font_mix_18(), C_TEXT, "-", 368, 18);
+  lv_obj_set_width(skd_pct_lb, 78);
+  lv_obj_set_style_text_align(skd_pct_lb, LV_TEXT_ALIGN_RIGHT, 0);
+
+  skd_tab_m = mk_label(p, font_mix_18(), C_TEXT, "分时", 34, 52);
+  skd_tab_k = mk_label(p, font_mix_18(), C_MUTED, "日K", 140, 52);
+  lv_obj_add_flag(skd_tab_m, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(skd_tab_k, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_ext_click_area(skd_tab_m, 12);
+  lv_obj_set_ext_click_area(skd_tab_k, 12);
+  lv_obj_set_style_border_color(skd_tab_m, lv_color_hex(C_TEXT), 0);
+  lv_obj_set_style_border_color(skd_tab_k, lv_color_hex(C_TEXT), 0);
+  lv_obj_set_style_border_width(skd_tab_m, 2, 0);
+  lv_obj_set_style_border_width(skd_tab_k, 2, 0);
+  lv_obj_set_style_pad_bottom(skd_tab_m, 4, 0);
+  lv_obj_set_style_pad_bottom(skd_tab_k, 4, 0);
+  lv_obj_add_event_cb(skd_tab_m, skd_tab_evt, LV_EVENT_CLICKED, (void *)(uintptr_t)'m');
+  lv_obj_add_event_cb(skd_tab_k, skd_tab_evt, LV_EVENT_CLICKED, (void *)(uintptr_t)'k');
+  skd_tab_paint();
+
+  skd_chart = lv_obj_create(p);
+  lv_obj_set_size(skd_chart, 412, 360);
+  lv_obj_set_pos(skd_chart, 34, 88);
+  lv_obj_set_style_bg_color(skd_chart, lv_color_hex(C_CARD), 0);
+  lv_obj_set_style_bg_opa(skd_chart, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(skd_chart, 12, 0);
+  lv_obj_set_style_border_width(skd_chart, 0, 0);
+  lv_obj_set_style_pad_all(skd_chart, 0, 0);
+  lv_obj_clear_flag(skd_chart, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(skd_chart, LV_OBJ_FLAG_EVENT_BUBBLE); // 点图空白也能关
+  lv_obj_add_event_cb(skd_chart, skd_chart_draw, LV_EVENT_DRAW_MAIN, NULL);
+
+  skd_msg = mk_label(p, font_mix_18(), C_DIM, "", 0, 250);
+  lv_obj_set_width(skd_msg, 480);
+  lv_obj_set_style_text_align(skd_msg, LV_TEXT_ALIGN_CENTER, 0);
+  show(skd_msg, false);
   return p;
 }
 
@@ -2012,90 +2456,6 @@ static lv_obj_t *build_sessions(lv_obj_t *parent) {
 }
 
 // ---------------------------------------------------------------------------
-// 页 · STATS（Tasks 右边）：今日四卡。数字来自桥接 ds，跨天由电脑清。
-// ---------------------------------------------------------------------------
-enum { DS_TASKS, DS_TIME, DS_TOOLS, DS_LONG, DS_COUNT };
-static lv_obj_t *ds_card[DS_COUNT];
-static lv_obj_t *ds_val[DS_COUNT];
-static lv_obj_t *ds_sub[DS_COUNT];
-static const char *DS_NAME[DS_COUNT] = { "TASKS", "TIME", "TOOLS", "LONGEST" };
-
-// 时长卡：不到一小时只写分/秒，满小时才带 h——480 上 30 号字放不下 "3h 12m 05s"。
-static void fmt_day_secs(uint32_t sec, char *buf, size_t n) {
-  if (sec >= 3600)
-    snprintf(buf, n, "%uh %02um", (unsigned)(sec / 3600), (unsigned)((sec % 3600) / 60));
-  else if (sec >= 60)
-    snprintf(buf, n, "%um", (unsigned)(sec / 60));
-  else
-    snprintf(buf, n, "%us", (unsigned)sec);
-}
-
-static lv_obj_t *build_stats(lv_obj_t *parent) {
-  lv_obj_t *p = mk_page(parent);
-  mk_head(p, UI_V_STATS);
-  // 不写 TODAY：顶栏已经是今天的上下文，再来一行分区小字只占地方。
-  // 卡顶标签用 18——以前 12 在一臂距离上几乎认不出 TASKS/TIME。
-
-  // 2×2：去掉 TODAY 后卡片上移、略加高，四张仍落在 dots 上面。
-  const int gap = 12;
-  const int cw = (HEAD_W - gap) / 2;
-  const int ch = 156;
-  const int y0 = 26;  // 去顶栏后上移
-
-  for (int i = 0; i < DS_COUNT; i++) {
-    int col = i % 2;
-    int row = i / 2;
-    int x = HEAD_X + col * (cw + gap);
-    int y = y0 + row * (ch + gap);
-
-    ds_card[i] = lv_obj_create(p);
-    lv_obj_set_size(ds_card[i], cw, ch);
-    lv_obj_set_pos(ds_card[i], x, y);
-    lv_obj_set_style_bg_color(ds_card[i], lv_color_hex(0x0E0E0E), 0);
-    lv_obj_set_style_bg_opa(ds_card[i], LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(ds_card[i], 18, 0);
-    lv_obj_set_style_border_width(ds_card[i], 0, 0);
-    lv_obj_set_style_pad_all(ds_card[i], 0, 0);
-    lv_obj_clear_flag(ds_card[i], LV_OBJ_FLAG_SCROLLABLE);
-
-    mk_label(ds_card[i], font_mix_18(), C_DIM, DS_NAME[i], 16, 16);
-
-    ds_val[i] = lv_label_create(ds_card[i]);
-    lv_obj_set_style_text_font(ds_val[i], &lv_font_montserrat_30, 0);
-    lv_obj_set_style_text_color(ds_val[i], lv_color_hex(C_TEXT), 0);
-    lv_label_set_text(ds_val[i], "0");
-    lv_obj_set_pos(ds_val[i], 16, 52);
-
-    ds_sub[i] = mk_label(ds_card[i], font_mix_14(), C_DIM, "", 16, 116);
-    lv_obj_set_width(ds_sub[i], cw - 32);
-    lv_label_set_long_mode(ds_sub[i], LV_LABEL_LONG_DOT);
-  }
-  lv_label_set_text(ds_sub[DS_TASKS], "sessions seen");
-  lv_label_set_text(ds_sub[DS_TIME], "agent runtime");
-  lv_label_set_text(ds_sub[DS_TOOLS], "tool / step calls");
-  lv_label_set_text(ds_sub[DS_LONG], "single run");
-
-  mk_dots(p, UI_V_STATS);
-  return p;
-}
-
-static void apply_stats(const Buddy *m) {
-  char b[24];
-  if (!m->day_on) {
-    for (int i = 0; i < DS_COUNT; i++) lv_label_set_text(ds_val[i], "-");
-    return;
-  }
-  snprintf(b, sizeof(b), "%u", (unsigned)m->day_tasks);
-  lv_label_set_text(ds_val[DS_TASKS], b);
-  fmt_day_secs(m->day_secs, b, sizeof(b));
-  lv_label_set_text(ds_val[DS_TIME], b);
-  snprintf(b, sizeof(b), "%u", (unsigned)m->day_tools);
-  lv_label_set_text(ds_val[DS_TOOLS], b);
-  fmt_day_secs(m->day_longest, b, sizeof(b));
-  lv_label_set_text(ds_val[DS_LONG], b);
-}
-
-// ---------------------------------------------------------------------------
 // 页 · DEVICES
 // ---------------------------------------------------------------------------
 enum { DV_WIFI, DV_IP, DV_RSSI, DV_BATT, DV_CLIENT, DV_PUSH, DV_COUNT };
@@ -2154,10 +2514,17 @@ static void reboot_evt(lv_event_t *e) {
   ESP.restart();
 }
 
+static void wifi_setup_evt(lv_event_t *e);  // Settings / 配对页 / 无网页共用
+
 static void forget_evt(lv_event_t *e) {
   (void)e;
+  // 本来就没存 WiFi：重启无意义，直接进配网
+  if (!net_has_wifi()) {
+    wifi_setup_evt(e);
+    return;
+  }
   extern void buddy_forget_wifi();
-  buddy_forget_wifi();
+  buddy_forget_wifi();   // 清 NVS + 重启 → 冷启 SoftAP（失败 STA 后当场开热点会崩）
 }
 
 // ---------------------------------------------------------------------------
@@ -2249,24 +2616,33 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_set_style_pad_all(s, 3, LV_PART_KNOB);
   lv_obj_add_event_cb(s, bright_evt, LV_EVENT_VALUE_CHANGED, nullptr);
 
+  // WiFi setup 是自救主入口（已配对 / USB 推帧跳过配对页时也能进）。
+  // Forget 会重启，只留给"坏密码卡死 STA"那种要清库的情况。
+  lv_obj_t *btn_ws = mk_btn(p, 42, 92, 396, 52, "WiFi setup", wifi_setup_evt, nullptr);
+  lv_obj_t *btn_ws_lb = lv_obj_get_child(btn_ws, 0);
+  if (btn_ws_lb) {
+    lv_obj_set_style_text_font(btn_ws_lb, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(btn_ws_lb, lv_color_hex(C_TEXT), 0);
+  }
+
   // ghost 只保留描边警示；字必须白，否则远看像空按钮
-  lv_obj_t *btn_fw = mk_btn(p, 42, 92, 190, 64, "Forget WiFi", forget_evt, nullptr, true);
-  lv_obj_t *btn_rb = mk_btn(p, 248, 92, 190, 64, "Reboot", reboot_evt, nullptr, true);
+  lv_obj_t *btn_fw = mk_btn(p, 42, 156, 190, 52, "Forget WiFi", forget_evt, nullptr, true);
+  lv_obj_t *btn_rb = mk_btn(p, 248, 156, 190, 52, "Reboot", reboot_evt, nullptr, true);
   lv_obj_t *btn_fw_lb = lv_obj_get_child(btn_fw, 0);
   lv_obj_t *btn_rb_lb = lv_obj_get_child(btn_rb, 0);
   if (btn_fw_lb) {
-    lv_obj_set_style_text_font(btn_fw_lb, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_font(btn_fw_lb, &lv_font_montserrat_22, 0);
     lv_obj_set_style_text_color(btn_fw_lb, lv_color_hex(C_TEXT), 0);
   }
   if (btn_rb_lb) {
-    lv_obj_set_style_text_font(btn_rb_lb, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_font(btn_rb_lb, &lv_font_montserrat_22, 0);
     lv_obj_set_style_text_color(btn_rb_lb, lv_color_hex(C_TEXT), 0);
   }
 
   // OTA：整行可点，左边"是什么"、右边"现在到哪一步"
   st_ota_row = lv_obj_create(p);
   lv_obj_set_size(st_ota_row, 396, 64);
-  lv_obj_set_pos(st_ota_row, 42, 174);
+  lv_obj_set_pos(st_ota_row, 42, 220);
   lv_obj_set_style_bg_color(st_ota_row, lv_color_hex(C_CARD), 0);
   lv_obj_set_style_bg_opa(st_ota_row, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(st_ota_row, 14, 0);
@@ -2287,8 +2663,8 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_label_set_text(st_ota_sub, st_ota_txt);
 
   lv_obj_t *about = lv_obj_create(p);
-  lv_obj_set_size(about, 396, 178);
-  lv_obj_set_pos(about, 42, 256);
+  lv_obj_set_size(about, 396, 168);
+  lv_obj_set_pos(about, 42, 298);
   lv_obj_set_style_bg_color(about, lv_color_hex(C_CARD), 0);
   lv_obj_set_style_bg_opa(about, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(about, 16, 0);
@@ -2308,6 +2684,89 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
 }
 
 // ---------------------------------------------------------------------------
+// No WiFi 门禁（已配对但 STA 没起来）
+//
+// 功能页全靠电脑推帧；没网再滑 Quota/Tasks 只会看 OFFLINE，入口还不好找。
+// 所以已配对 && !sta 时整屏只留 Retry / Change WiFi，连上了才放行 tileview。
+// ---------------------------------------------------------------------------
+static lv_obj_t *nw_ssid_lb, *nw_msg_lb, *nw_retry_btn;
+
+static void nw_retry_evt(lv_event_t *e) {
+  (void)e;
+  if (!net_has_wifi()) {
+    wifi_setup_evt(e);   // 没存过账号，Retry 没意义，直接去选网
+    return;
+  }
+  if (nw_msg_lb) {
+    lv_label_set_text(nw_msg_lb, "connecting...");
+    lv_obj_set_style_text_color(nw_msg_lb, lv_color_hex(C_DIM), 0);
+  }
+  net_wifi_retry();
+}
+
+static void nowifi_paint() {
+  if (!pan_nowifi) return;
+  const NetInfo *ni = net_info();
+  if (net_has_wifi() && ni && ni->ssid[0]) {
+    lv_label_set_text(nw_ssid_lb, ni->ssid);
+  } else if (ni && ni->ap && ni->ap_ssid[0]) {
+    // 冷启 SoftAP：告诉用户热点名；屏上仍走 Change WiFi
+    char b[48];
+    snprintf(b, sizeof(b), "AP %s", ni->ap_ssid);
+    lv_label_set_text(nw_ssid_lb, b);
+  } else {
+    lv_label_set_text(nw_ssid_lb, "no network saved");
+  }
+  if (nw_retry_btn) show(nw_retry_btn, net_has_wifi());
+}
+
+static void ui_shell_nowifi(void) {
+  if (skd_open) skd_close();
+  if (dt_open) {
+    dt_open = false;
+    if (pan_detail) show(pan_detail, false);
+  }
+  show(tv, false);
+  show(pan_pair, false);
+  show(pan_nowifi, true);
+  nowifi_paint();
+  if (nw_msg_lb && net_has_wifi()) {
+    lv_label_set_text(nw_msg_lb, "connection failed");
+    lv_obj_set_style_text_color(nw_msg_lb, lv_color_hex(0xEF4444), 0);
+  } else if (nw_msg_lb) {
+    lv_label_set_text(nw_msg_lb, "set up wifi to continue");
+    lv_obj_set_style_text_color(nw_msg_lb, lv_color_hex(C_DIM), 0);
+  }
+}
+
+static lv_obj_t *build_nowifi(lv_obj_t *parent) {
+  lv_obj_t *p = mk_page(parent);
+
+  lv_obj_t *t = mk_label(p, font_mix_20(), C_TEXT, "No WiFi", 40, 100);
+  lv_obj_set_width(t, 400);
+  lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+
+  nw_ssid_lb = mk_label(p, &lv_font_montserrat_22, C_TEXT, "-", 40, 150);
+  lv_obj_set_width(nw_ssid_lb, 400);
+  lv_obj_set_style_text_align(nw_ssid_lb, LV_TEXT_ALIGN_CENTER, 0);
+
+  nw_msg_lb = mk_label(p, font_mix_14(), C_DIM, "connection failed", 40, 196);
+  lv_obj_set_width(nw_msg_lb, 400);
+  lv_obj_set_style_text_align(nw_msg_lb, LV_TEXT_ALIGN_CENTER, 0);
+
+  nw_retry_btn = mk_btn(p, 42, 280, 396, 64, "Retry", nw_retry_evt, nullptr);
+  lv_obj_t *rl = lv_obj_get_child(nw_retry_btn, 0);
+  if (rl) lv_obj_set_style_text_font(rl, &lv_font_montserrat_24, 0);
+
+  lv_obj_t *chg = mk_btn(p, 42, 360, 396, 64, "Change WiFi", wifi_setup_evt, nullptr);
+  lv_obj_t *cl = lv_obj_get_child(chg, 0);
+  if (cl) lv_obj_set_style_text_font(cl, &lv_font_montserrat_24, 0);
+
+  show(p, false);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
 // 配对页（未配对时全屏）
 //
 // 方向：设备是申请方。屏幕广播找电脑 → 选中一台 → 触摸键盘输 6 位码。
@@ -2318,8 +2777,9 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
 // paired with this screen" 永远挂在扫描页第一张卡片上——就是"上一步的内容还
 // 叠在新页面上"那个 bug 的全部原因。
 static lv_obj_t *pr_scan, *pr_key, *pr_client, *pr_unpair, *pr_caption;
+static lv_obj_t *pr_title;   // 根上的 PAIR 标题：进配网时要藏，否则跟热点列表叠字
 
-static lv_obj_t *sc_status, *sc_empty;
+static lv_obj_t *sc_status, *sc_wifi, *sc_empty;
 static lv_obj_t *sc_row[NET_MAX_HOSTS], *sc_name[NET_MAX_HOSTS], *sc_ip[NET_MAX_HOSTS];
 static lv_obj_t *k_d1, *k_d2, *k_msg;
 static lv_obj_t *wifi_btn;
@@ -2329,6 +2789,7 @@ static lv_obj_t *pr_ap, *pr_pw;
 static lv_obj_t *ap_status, *ap_row[NET_MAX_AP], *ap_name[NET_MAX_AP], *ap_meta[NET_MAX_AP];
 static lv_obj_t *pw_ssid, *pw_text, *pw_msg;
 static int  g_wifi_page = 0;          // 0=不在配网  1=热点列表  2=密码
+static bool g_wifi_from_settings = false;  // Settings 进来的：返回要回 tileview，别卡在配对页
 static char g_ap_ssid[33] = "";
 static char g_pwd[64] = "";
 static bool g_shift = false;
@@ -2476,6 +2937,8 @@ static void wifi_show(int page) {
   show(pr_client, false);
   show(pr_unpair, false);
   show(pr_caption, false);
+  // 配网页自带标题；根上 PAIR 留着会和 "choose your wifi" 叠在一起
+  show(pr_title, page == 0);
   if (page == 2) {
     lv_label_set_text(pw_ssid, g_ap_ssid);
     lv_label_set_text(pw_msg, "");
@@ -2576,8 +3039,48 @@ static void ap_evt(lv_event_t *e) {
   }
 }
 
-static void wifi_evt(lv_event_t *e) {
+static void wifi_leave() {
+  // 配网收尾：没 STA 的已配对必须回 No WiFi 门禁，不能露功能页
+  g_wifi_page = 0;
+  show(pr_ap, false);
+  show(pr_pw, false);
+  const NetInfo *ni = net_info();
+  bool paired = ni && ni->paired;
+  bool sta = ni && ni->sta;
+  g_wifi_from_settings = false;
+  if (paired && !sta) {
+    show(pan_pair, false);
+    ui_shell_nowifi();
+  } else if (paired && sta) {
+    show(pan_nowifi, false);
+    show(pan_pair, false);
+    show(tv, true);
+    ui_go(UI_V_SETTINGS);
+  } else {
+    show(pan_nowifi, false);
+    ui_pair_show(true, false, false);
+    if (sta) net_scan_start();
+  }
+}
+
+static void wifi_setup_evt(lv_event_t *e) {
   (void)e;
+  // 配网控件挂在 pan_pair：已配对 / No WiFi 门禁也要把它盖上来
+  int v = ui_view();
+  g_wifi_from_settings = (v == UI_V_SETTINGS || v == UI_V_NOWIFI ||
+                          (v != UI_V_PAIR && v < UI_V_COUNT));
+  show(tv, false);
+  show(pan_nowifi, false);
+  show(pan_pair, true);
+  net_wifi_stage_reset();
+  net_wifi_scan_start();
+  wifi_show(1);
+}
+
+static void wifi_evt(lv_event_t *e) {
+  // 配对扫描页底部按钮：同样进扫热点，但不记成 Settings 来源
+  (void)e;
+  g_wifi_from_settings = false;
   net_wifi_stage_reset();
   net_wifi_scan_start();
   wifi_show(1);
@@ -2585,8 +3088,7 @@ static void wifi_evt(lv_event_t *e) {
 
 static void wifi_back_evt(lv_event_t *e) {
   (void)e;
-  ui_pair_show(true, false, false);
-  net_scan_start();
+  wifi_leave();
 }
 
 static void wifi_rescan_evt(lv_event_t *e) {
@@ -2603,25 +3105,34 @@ static void pwd_back_evt(lv_event_t *e) {
 static lv_obj_t *build_pair(lv_obj_t *parent) {
   lv_obj_t *p = mk_page(parent);
 
-  mk_label(p, &lv_font_montserrat_14, C_MUTED, "PAIR", 34, 30);
+  // 跟 Settings 同级字号：14 在这块屏上等于没写
+  pr_title = mk_label(p, &lv_font_montserrat_22, C_MUTED, "PAIR", 34, 18);
 
   // ---- 扫描页 ----
   pr_scan = mk_page(p);
-  mk_label(pr_scan, &lv_font_montserrat_18, C_DIM, "find your computer", 34, 48);
-  mk_btn(pr_scan, 296, 36, 150, 44, "Scan again", rescan_evt, nullptr);
+  mk_label(pr_scan, &lv_font_montserrat_22, C_TEXT, "find your computer", 34, 48);
+  lv_obj_t *btn_resc = mk_btn(pr_scan, 286, 40, 160, 48, "Scan again", rescan_evt, nullptr);
+  lv_obj_t *btn_resc_lb = lv_obj_get_child(btn_resc, 0);
+  if (btn_resc_lb) lv_obj_set_style_text_font(btn_resc_lb, &lv_font_montserrat_18, 0);
 
-  sc_status = mk_label(pr_scan, &lv_font_montserrat_16, C_MUTED, "scanning...", 34, 92);
+  // 必须一眼看出有没有网：以前只写 no computer，WiFi 其实通着也像断了
+  sc_wifi = mk_label(pr_scan, font_mix_18(), C_DIM, "WiFi …", 34, 96);
+  lv_obj_set_width(sc_wifi, 412);
 
-  sc_empty = mk_label(pr_scan, &lv_font_montserrat_16, C_MUTED,
-                      "no computer found\nsame wifi? then Scan again", 34, 190);
+  sc_status = mk_label(pr_scan, &lv_font_montserrat_18, C_MUTED, "scanning...", 34, 124);
+  lv_obj_set_width(sc_status, 412);
+
+  sc_empty = mk_label(pr_scan, font_mix_16(), C_MUTED,
+                      "open AgentDeck on the PC\nsame WiFi · then Scan again", 34, 220);
   lv_obj_set_width(sc_empty, 412);
   lv_obj_set_style_text_align(sc_empty, LV_TEXT_ALIGN_CENTER, 0);
   show(sc_empty, false);
 
+  // 最多 4 台；行距要给底部 Change WiFi 留空，不能压住按钮
   for (int i = 0; i < NET_MAX_HOSTS; i++) {
     lv_obj_t *r = lv_obj_create(pr_scan);
-    lv_obj_set_size(r, 412, 64);
-    lv_obj_set_pos(r, 34, 124 + i * 72);
+    lv_obj_set_size(r, 412, 56);
+    lv_obj_set_pos(r, 34, 152 + i * 62);
     lv_obj_set_style_bg_color(r, lv_color_hex(C_CARD), 0);
     lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(r, lv_color_hex(0x1A1A1A), LV_STATE_PRESSED);
@@ -2632,23 +3143,23 @@ static lv_obj_t *build_pair(lv_obj_t *parent) {
     lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(r, scan_evt, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
-    sc_name[i] = mk_label(r, &lv_font_montserrat_20, C_TEXT, "PC", 18, 12);
-    sc_ip[i]   = mk_label(r, &lv_font_montserrat_14, C_MUTED, "", 18, 38);
+    sc_name[i] = mk_label(r, &lv_font_montserrat_22, C_TEXT, "PC", 18, 6);
+    sc_ip[i]   = mk_label(r, &lv_font_montserrat_16, C_MUTED, "", 18, 32);
     sc_row[i]  = r;
     show(r, false);
   }
 
   // ---- 输码页 ----
   pr_key = mk_page(p);
-  mk_btn(pr_key, 34, 36, 70, 44, "<", back_evt, nullptr);
-  mk_label(pr_key, &lv_font_montserrat_16, C_DIM, "type the code from the pc", 120, 50);
+  mk_btn(pr_key, 34, 36, 70, 48, "<", back_evt, nullptr);
+  mk_label(pr_key, &lv_font_montserrat_20, C_DIM, "type the code from the pc", 120, 48);
 
-  k_d1 = mk_label(pr_key, &lv_font_montserrat_36, C_TEXT, "___", 118, 96);
-  k_d2 = mk_label(pr_key, &lv_font_montserrat_36, C_TEXT, "___", 258, 96);
+  k_d1 = mk_label(pr_key, &lv_font_montserrat_40, C_TEXT, "___", 110, 96);
+  k_d2 = mk_label(pr_key, &lv_font_montserrat_40, C_TEXT, "___", 268, 96);
   lv_obj_set_style_text_letter_space(k_d1, 8, 0);
   lv_obj_set_style_text_letter_space(k_d2, 8, 0);
 
-  k_msg = mk_label(pr_key, font_mix_14(), C_ACC, "", 34, 138);
+  k_msg = mk_label(pr_key, font_mix_16(), C_ACC, "", 34, 148);
   lv_obj_set_width(k_msg, 412);
   lv_obj_set_style_text_align(k_msg, LV_TEXT_ALIGN_CENTER, 0);
 
@@ -2660,8 +3171,8 @@ static lv_obj_t *build_pair(lv_obj_t *parent) {
   };
   for (int i = 0; i < 12; i++) {
     int x = 40 + (i % 3) * 134;
-    int y = 164 + (i / 3) * 82;
-    lv_obj_t *b = mk_key(pr_key, x, y, 120, 62, SHOW[i], key_evt, (void *)KEYS[i]);
+    int y = 178 + (i / 3) * 78;
+    lv_obj_t *b = mk_key(pr_key, x, y, 120, 66, SHOW[i], key_evt, (void *)KEYS[i]);
     if (i == 11) {   // OK 高亮：这是这一屏唯一的"提交"
       lv_obj_set_style_bg_color(b, lv_color_hex(C_ACC), 0);
       lv_obj_t *l = lv_obj_get_child(b, 0);
@@ -2669,21 +3180,23 @@ static lv_obj_t *build_pair(lv_obj_t *parent) {
     }
   }
 
-  // 没连上 WiFi 时，屏上唯一能自救的入口
-  wifi_btn = mk_btn(pr_scan, 34, 414, 412, 44, "WiFi setup", wifi_evt, nullptr);
-  show(wifi_btn, false);
+  // 有网也要留着：改热点 / 看清「其实已经连上了」
+  wifi_btn = mk_btn(pr_scan, 34, 408, 412, 52, "WiFi setup", wifi_evt, nullptr);
+  lv_obj_t *wifi_lb = lv_obj_get_child(wifi_btn, 0);
+  if (wifi_lb) lv_obj_set_style_text_font(wifi_lb, &lv_font_montserrat_22, 0);
+  show(wifi_btn, true);
 
   // ---- 配网：热点列表 ----
   pr_ap = mk_page(p);
-  mk_btn(pr_ap, 12, 34, 62, 40, "<", wifi_back_evt, nullptr);
-  mk_label(pr_ap, &lv_font_montserrat_16, C_DIM, "choose your wifi", 86, 44);
-  ap_status = mk_label(pr_ap, &lv_font_montserrat_14, C_MUTED, "searching...", 20, 78);
+  mk_btn(pr_ap, 12, 28, 70, 48, "<", wifi_back_evt, nullptr);
+  mk_label(pr_ap, &lv_font_montserrat_22, C_TEXT, "choose your wifi", 92, 38);
+  ap_status = mk_label(pr_ap, &lv_font_montserrat_18, C_MUTED, "searching...", 20, 84);
   lv_obj_set_width(ap_status, 440);
 
   for (int i = 0; i < 6; i++) {
     lv_obj_t *r = lv_obj_create(pr_ap);
-    lv_obj_set_size(r, 440, 46);
-    lv_obj_set_pos(r, 20, 104 + i * 52);
+    lv_obj_set_size(r, 440, 52);
+    lv_obj_set_pos(r, 20, 116 + i * 50);
     lv_obj_set_style_bg_color(r, lv_color_hex(C_CARD), 0);
     lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(r, lv_color_hex(0x1A1A1A), LV_STATE_PRESSED);
@@ -2694,26 +3207,29 @@ static lv_obj_t *build_pair(lv_obj_t *parent) {
     lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(r, ap_evt, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
-    ap_name[i] = mk_label(r, font_mix_18(), C_TEXT, "", 18, 12);
-    lv_obj_set_width(ap_name[i], 230);
-    ap_meta[i] = mk_label(r, &lv_font_montserrat_14, C_MUTED, "", 18, 15);
-    lv_obj_set_width(ap_meta[i], 404);
+    // 左 SSID、右信号：以前两个 label 都钉在 (18,12/15)，字叠成一团
+    ap_name[i] = mk_label(r, font_mix_18(), C_TEXT, "", 14, 14);
+    lv_obj_set_width(ap_name[i], 250);
+    ap_meta[i] = mk_label(r, &lv_font_montserrat_16, C_MUTED, "", 270, 16);
+    lv_obj_set_width(ap_meta[i], 156);
     lv_obj_set_style_text_align(ap_meta[i], LV_TEXT_ALIGN_RIGHT, 0);
     ap_row[i] = r;
     show(r, false);
   }
 
-  mk_btn(pr_ap, 20, 420, 440, 46, "Scan again", wifi_rescan_evt, nullptr);
+  lv_obj_t *ap_resc = mk_btn(pr_ap, 20, 414, 440, 52, "Scan again", wifi_rescan_evt, nullptr);
+  lv_obj_t *ap_resc_lb = lv_obj_get_child(ap_resc, 0);
+  if (ap_resc_lb) lv_obj_set_style_text_font(ap_resc_lb, &lv_font_montserrat_20, 0);
 
   // ---- 配网：密码 ----
   pr_pw = mk_page(p);
-  mk_btn(pr_pw, 12, 34, 62, 40, "<", pwd_back_evt, nullptr);
-  mk_label(pr_pw, &lv_font_montserrat_14, C_MUTED, "PASSWORD", 86, 40);
-  pw_ssid = mk_label(pr_pw, &lv_font_montserrat_18, C_TEXT, "-", 86, 56);
-  lv_obj_set_width(pw_ssid, 370);
+  mk_btn(pr_pw, 12, 28, 70, 48, "<", pwd_back_evt, nullptr);
+  mk_label(pr_pw, &lv_font_montserrat_18, C_MUTED, "PASSWORD", 92, 28);
+  pw_ssid = mk_label(pr_pw, font_mix_20(), C_TEXT, "-", 92, 54);
+  lv_obj_set_width(pw_ssid, 360);
   pw_text = mk_label(pr_pw, &lv_font_montserrat_24, C_MUTED, "password", 20, 96);
   lv_obj_set_width(pw_text, 440);
-  pw_msg = mk_label(pr_pw, font_mix_14(), C_ACC, "", 20, 126);
+  pw_msg = mk_label(pr_pw, font_mix_16(), C_ACC, "", 20, 128);
   lv_obj_set_width(pw_msg, 440);
 
   // 字母键：三行 10/9/7，索引与 key_char() 对齐
@@ -2759,6 +3275,7 @@ static void ui_pair_show(bool scan, bool key, bool paired) {
   show(pr_client, paired);
   show(pr_caption, paired);
   show(pr_unpair, paired);
+  show(pr_title, scan || paired);  // 输码页自己有说明，别再叠 PAIR
   // 从配网里退出来时一并收掉这两页，否则会和扫描页叠在一起
   if (g_wifi_page) {
     show(pr_ap, false);
@@ -2780,9 +3297,11 @@ void ui_init() {
   lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
   lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-  // 未配对时唯一一屏
+  // 未配对 / 无网门禁：两块全屏层，互斥于 tileview
   pan_pair = build_pair(scr);
+  pan_nowifi = build_nowifi(scr);
   show(pan_pair, true);
+  show(pan_nowifi, false);
   ui_pair_show(true, false, false);
   net_on_pair_done(ui_pair_done_cb);
 
@@ -2807,20 +3326,18 @@ void ui_init() {
   tiles[UI_V_STOCKS]   = lv_tileview_add_tile(tv, 1, 0, LV_DIR_HOR);
   tiles[UI_V_QUOTA]    = lv_tileview_add_tile(tv, 2, 0, LV_DIR_HOR);
   tiles[UI_V_TASKS]    = lv_tileview_add_tile(tv, 3, 0, LV_DIR_HOR);
-  tiles[UI_V_STATS]    = lv_tileview_add_tile(tv, 4, 0, LV_DIR_HOR);
-  tiles[UI_V_DEVICES]  = lv_tileview_add_tile(tv, 5, 0, LV_DIR_HOR);
-  tiles[UI_V_SETTINGS] = lv_tileview_add_tile(tv, 6, 0, LV_DIR_HOR);
+  tiles[UI_V_DEVICES]  = lv_tileview_add_tile(tv, 4, 0, LV_DIR_HOR);
+  tiles[UI_V_SETTINGS] = lv_tileview_add_tile(tv, 5, 0, LV_DIR_HOR);
 
   water_load();   // 建页之前先读回杯数，否则第一帧显示 0
   build_water(tiles[UI_V_WATER]);
   build_stocks(tiles[UI_V_STOCKS]);
   build_quota(tiles[UI_V_QUOTA]);
   build_sessions(tiles[UI_V_TASKS]);
-  build_stats(tiles[UI_V_STATS]);
   build_devices(tiles[UI_V_DEVICES]);
   build_settings(tiles[UI_V_SETTINGS]);
 
-  // 开机用 NVS 里上次电脑推过的版式；没有就保持默认 7 列。
+  // 开机用 NVS 里上次电脑推过的版式；没有就保持默认（应用页 + SETTINGS 钉尾）。
   layout_load_nvs();
 
   show(tv, false);   // 由 net 的配对状态决定显示哪一屏
@@ -2829,6 +3346,7 @@ void ui_init() {
   pan_detail = build_detail();
   // 时钟页同一层，建在详情之后（后建的画在上面）；两者互斥，detail 开着就不弹
   pan_clock = build_clock();
+  pan_skd = build_skd();  // 自选分时/日K，与详情互斥
   // 全局顶栏已去掉：电量改在 Devices 行里看，不再挂 layer_top。
   water_paint();
 
@@ -2843,21 +3361,33 @@ void ui_init() {
 }
 
 void ui_go(int view) {
+  if (view == UI_V_NOWIFI) {
+    ui_shell_nowifi();
+    return;
+  }
   if (view == UI_V_PAIR) {
+    show(pan_nowifi, false);
     show(pan_pair, true);
     show(tv, false);
     return;
   }
   if (view < 0 || view >= UI_V_COUNT) return;
+  // 已配对却没 STA：功能页没用，一律拦到 No WiFi（配网流程 g_wifi_page 除外）
+  if (net_info() && net_info()->paired && !net_info()->sta && !g_wifi_page) {
+    ui_shell_nowifi();
+    return;
+  }
   // 列号 ≠ UI_V_*：按 tile 指针滚，避免 set_tile_id 找错位置。
   view = layout_resolve(view);
   if (!tiles[view]) return;
+  show(pan_nowifi, false);
   show(pan_pair, false);
   show(tv, true);
   lv_obj_set_tile(tv, tiles[view], LV_ANIM_ON);
 }
 
 int ui_view() {
+  if (pan_nowifi && !lv_obj_has_flag(pan_nowifi, LV_OBJ_FLAG_HIDDEN)) return UI_V_NOWIFI;
   if (!pan_pair || !lv_obj_has_flag(pan_pair, LV_OBJ_FLAG_HIDDEN)) return UI_V_PAIR;
   lv_obj_t *act = lv_tileview_get_tile_act(tv);
   for (int i = 0; i < UI_V_COUNT; i++) if (tiles[i] == act) return i;
@@ -2976,13 +3506,16 @@ void ui_apply(const Buddy *m) {
   hdr_apply(m);
 
   // USB 串口来的帧也算在线：桥接插着线就能用，不必先配网配对。
-  // 10 秒内没新帧就当作断了（拔线），页面停在原处，胶囊会自己变 OFFLINE。
-  if (ui_view() == UI_V_PAIR && s_serial_at && millis() - s_serial_at < 10000) {
+  // 但没 STA 时别把人从配对页拽走——WiFi setup 只在配对页底部（Settings 也能进），
+  // 一跳到 Quota 就找不到配网入口，逻辑断环。
+  if (ui_view() == UI_V_PAIR && s_serial_at && millis() - s_serial_at < 10000 &&
+      net_info() && net_info()->sta) {
     ui_go(UI_V_QUOTA);
     Serial.println("[ui] serial link up -> quota page");
   }
 
   detail_apply(m);
+  skd_apply(m);
   clock_tick(m);             // 有任务才拆时钟；空心跳粘住（见 ck_latched）
   apply_quota(m);            // 配额页无论当前在哪都要保持正确，切过去才不会看到旧值
   stocks_paint(m);           // 同理：滑到股票页时不该还是开机空态
@@ -3065,10 +3598,20 @@ static void wifi_tick() {
     int st = net_wifi_stage();
     if (st == 2) {
       lv_label_set_text(pw_msg, "connected");
-      wifi_show(0);            // 回扫描页，接着找电脑
-      net_scan_start();
+      // 连上了：未配对继续找电脑；从 Settings 来的 / 已配对 → 回设置页
+      if (g_wifi_from_settings || (net_info() && net_info()->paired)) {
+        wifi_leave();
+      } else {
+        wifi_show(0);
+        net_scan_start();
+      }
     } else if (st == 3) {
-      lv_label_set_text(pw_msg, "no luck - wrong password?");
+      // why==1 才像密码；超时/射频忙绝不能骂密码（用户密码经常是对的）
+      int why = net_wifi_fail_reason();
+      const char *msg = (why == 1) ? "auth failed - check password"
+                      : (why == 2) ? "network not found"
+                      :              "still connecting - tap Retry";
+      lv_label_set_text(pw_msg, msg);
       lv_obj_set_style_text_color(pw_msg, lv_color_hex(0xEF4444), 0);
       net_wifi_stage_reset();
     }
@@ -3092,6 +3635,24 @@ void ui_tick(const Buddy *m) {
   if (slow) settings_tick();   // 设置页的 OTA 状态行
   water_tick();  // 到点要准，不跟 slow 绑
 
+  // 配网流程（扫热点/键盘）自己管壳，别被门禁/配对状态刷走
+  if (g_wifi_page) {
+    if (slow) wifi_tick();
+    return;
+  }
+
+  // 已配对无 STA → 钉死 No WiFi；连上了从门禁放行进 home
+  if (ni->paired && !ni->sta) {
+    if (ui_view() != UI_V_NOWIFI) ui_shell_nowifi();
+    else if (slow) nowifi_paint();
+    return;
+  }
+  if (ni->paired && ni->sta && ui_view() == UI_V_NOWIFI) {
+    show(pan_nowifi, false);
+    ui_go(layout_resolve(lay_home));
+    return;
+  }
+
   int view = ui_view();
 
   // ---- 配对页 ----
@@ -3099,30 +3660,40 @@ void ui_tick(const Buddy *m) {
     bool paired = ni->paired;
 
     if (paired) {
-      ui_pair_show(false, false, true);
-      lv_label_set_text(pr_client, ni->client[0] ? ni->client : "desktop");
+      // 有网的已配对不应停在配对页；无网已在上面门禁处理
+      ui_go(layout_resolve(lay_home));
       return;
     }
 
-    // 配网流程自己管这几页，别被下面的"扫描页"状态刷走
-    if (g_wifi_page) {
-      if (slow) wifi_tick();
-      return;
-    }
-
-    // WiFi 一起来就自动扫一次，用户不用先点 Scan
+    // WiFi 起来后：early 已扫过就别清掉；没有主机再补扫一轮
     static bool kicked = false;
     if (!kicked && (ni->sta || ni->ap)) {
       kicked = true;
-      net_scan_start();
+      if (net_host_count() == 0) net_scan_start();
       ui_pair_show(true, false, false);
     }
 
     if (slow) {
-      // 没上网时把配网入口亮出来：这一屏只有它能救场
-      show(wifi_btn, !ni->sta);
+      show(wifi_btn, true);
+      lv_obj_t *wlb = wifi_btn ? lv_obj_get_child(wifi_btn, 0) : nullptr;
+      if (wlb) lv_label_set_text(wlb, ni->sta ? "Change WiFi" : "WiFi setup");
 
-      if (net_scanning()) {
+      if (sc_wifi) {
+        char wb[72];
+        if (ni->sta && ni->ssid[0]) {
+          snprintf(wb, sizeof(wb), "WiFi · %s · %s", ni->ssid,
+                   ni->ip[0] ? ni->ip : "…");
+        } else if (ni->ap && ni->ap_ssid[0]) {
+          snprintf(wb, sizeof(wb), "AP · %s · setup WiFi", ni->ap_ssid);
+        } else {
+          snprintf(wb, sizeof(wb), "WiFi off · tap setup below");
+        }
+        lv_label_set_text(sc_wifi, wb);
+        lv_obj_set_style_text_color(sc_wifi,
+            lv_color_hex(ni->sta ? C_TEXT : C_ACC), 0);
+      }
+
+      if (net_scanning() && net_host_count() == 0) {
         lv_label_set_text(sc_status, "scanning the local network...");
         show(sc_empty, false);
         for (int i = 0; i < NET_MAX_HOSTS; i++) show(sc_row[i], false);
@@ -3130,8 +3701,15 @@ void ui_tick(const Buddy *m) {
         int n = net_host_count();
         char b[48];
         if (n == 0) {
-          lv_label_set_text(sc_status, ni->sta ? "no computer found" : "not on wifi yet");
-          show(sc_empty, ni->sta);
+          if (ni->sta) {
+            lv_label_set_text(sc_status, "no computer found");
+            lv_label_set_text(sc_empty,
+                              "open AgentDeck on the PC\nsame WiFi · then Scan again");
+          } else {
+            lv_label_set_text(sc_status, "not on wifi yet");
+            lv_label_set_text(sc_empty, "tap WiFi setup below");
+          }
+          show(sc_empty, true);
         } else {
           snprintf(b, sizeof(b), "%d computer%s found - tap one", n, n == 1 ? "" : "s");
           lv_label_set_text(sc_status, b);
@@ -3156,9 +3734,6 @@ void ui_tick(const Buddy *m) {
 
   // ---- Quota ----（数据 60 秒才变一次，400ms 的节奏已经足够）
   if (view == UI_V_QUOTA && slow) apply_quota(m);
-
-  // ---- Stats ----
-  if (view == UI_V_STATS && slow) apply_stats(m);
 
   // ---- Tasks ----
   if (view == UI_V_TASKS) {

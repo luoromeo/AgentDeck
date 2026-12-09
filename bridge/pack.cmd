@@ -23,6 +23,7 @@ rem 再在 exe 旁放一份 virtual_screen.html + assets：改预览不用重打
 copy /y virtual_screen.html dist\AgentDeck\virtual_screen.html >nul
 if not exist dist\AgentDeck\assets mkdir dist\AgentDeck\assets
 copy /y assets\*.png dist\AgentDeck\assets\ >nul
+if exist assets\app_icon.ico copy /y assets\app_icon.ico dist\AgentDeck\assets\app_icon.ico >nul
 
 echo.
 echo [ok] %cd%\dist\AgentDeck\AgentDeck.exe

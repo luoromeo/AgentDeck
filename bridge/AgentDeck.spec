@@ -16,6 +16,8 @@ a = Analysis(
         ('assets/icon_cursor.png', 'assets'),
         ('assets/icon_workbuddy.png', 'assets'),
         ('assets/icon_dsh.png', 'assets'),
+        ('assets/app_icon.png', 'assets'),
+        ('assets/app_icon.ico', 'assets'),
     ],
     hiddenimports=[],
     hookspath=[],
@@ -43,6 +45,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='assets/app_icon.ico',
 )
 
 coll = COLLECT(

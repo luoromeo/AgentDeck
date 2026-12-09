@@ -6,17 +6,18 @@
 // 最左边是喝水（一天里发生最多次的小事，抬手就能记一杯），往右是股票
 // （扫一眼行情），再往右是额度和"电脑那边在干什么"。
 // 配对成功落在 QUOTA 而不是最左页：用户最常问的是"额度还剩多少"。
+// 今日统计页已删：四张卡占 LVGL 堆却几乎不看，省页也省内存。
 #define UI_V_WATER     0
 #define UI_V_STOCKS    1   // 原 POMO 列号；番茄钟已删
 #define UI_V_QUOTA     2
 #define UI_V_TASKS     3
-#define UI_V_STATS     4
-#define UI_V_DEVICES   5
-#define UI_V_SETTINGS  6
-#define UI_V_COUNT     7
+#define UI_V_DEVICES   4
+#define UI_V_SETTINGS  5
+#define UI_V_COUNT     6
 
-// 配对页不在滑动序列里：未配对时它就是唯一一屏
-#define UI_V_PAIR     9
+// 不在滑动序列里的全屏层
+#define UI_V_NOWIFI   8   // 已配对但没 STA：只能重试 / 改 WiFi，不进功能页
+#define UI_V_PAIR     9   // 未配对时的配对页
 
 void ui_init();
 void ui_apply(const Buddy *m);
@@ -38,9 +39,11 @@ void ui_layout_apply(const uint8_t *pages, uint8_t n, uint8_t home);
 // 电脑 st.we：喝水提醒间隔（0/30/45/60 分钟）。入口在桥接，设备 SETTINGS 不再改。
 void ui_water_set_every(uint8_t minutes);
 
-// 用户点开了一条会话 → 取出待发的详情请求（sid），没有就返回 false。
-// 由 net.cpp 在 /api/state 的响应里捎带回去：设备是纯 server，不主动连电脑。
-bool ui_take_want(char *sid, unsigned n);
+// 用户点开了会话详情或自选图 → 取出一次 want。
+// kind 写入 "d"（会话 sid）或 "sk"（股票 code）；mode 仅 sk 有意义（"m"/"k"）。
+// 由 net.cpp 在 /api/state 回执里捎带：设备是纯 server，不主动连电脑。
+bool ui_take_want(char *kind, unsigned kn, char *id, unsigned in,
+                  char *mode, unsigned mn);
 
 // 亮度（0~255）。UI 只管数值，实际推给面板由 main 注册回调。
 typedef void (*ui_bright_cb)(int v);

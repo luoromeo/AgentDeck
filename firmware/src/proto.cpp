@@ -12,7 +12,7 @@ static int page_id_from(const char *s) {
   if (!strcmp(s, "stocks"))  return UI_V_STOCKS;
   if (!strcmp(s, "quota"))   return UI_V_QUOTA;
   if (!strcmp(s, "tasks"))   return UI_V_TASKS;
-  if (!strcmp(s, "stats"))   return UI_V_STATS;
+  // "stats" 已下线：旧 pages.json 里若还带着就丢掉，别映射到错页
   if (!strcmp(s, "devices")) return UI_V_DEVICES;
   return -1;
 }
@@ -97,6 +97,49 @@ bool proto_feed(const char *line, Buddy *m) {
     return true;
   }
 
+  // 自选分时/日K：点开才推；字段见 specs/2026-12-09-stock-chart-overlay-design.md
+  if (strcmp(type, "skd") == 0) {
+    copy_utf8(m->skd_code, sizeof(m->skd_code), doc["c"] | "");
+    copy_utf8(m->skd_name, sizeof(m->skd_name), doc["n"] | "");
+    m->skd_price = doc["p"].isNull() ? NAN : (float)(doc["p"] | 0.0);
+    m->skd_pct   = doc["pct"].isNull() ? NAN : (float)(doc["pct"] | 0.0);
+    m->skd_prev  = doc["prev"].isNull() ? NAN : (float)(doc["prev"] | 0.0);
+    const char *md = doc["m"] | "m";
+    m->skd_mode = (md[0] == 'k' || md[0] == 'K') ? 'k' : 'm';
+    copy_utf8(m->skd_err, sizeof(m->skd_err), doc["err"] | "");
+    m->skd_pn = 0;
+    m->skd_bn = 0;
+    JsonArray pts = doc["pts"].as<JsonArray>();
+    if (!pts.isNull()) {
+      for (JsonVariant v : pts) {
+        if (m->skd_pn >= BUDDY_SKD_PTS) break;
+        JsonArray row = v.as<JsonArray>();
+        if (row.isNull() || row.size() < 2) continue;
+        m->skd_pts[m->skd_pn].t = (int16_t)(row[0] | 0);
+        m->skd_pts[m->skd_pn].p = (float)(row[1] | 0.0);
+        m->skd_pn++;
+      }
+    }
+    JsonArray bars = doc["bars"].as<JsonArray>();
+    if (!bars.isNull()) {
+      for (JsonVariant v : bars) {
+        if (m->skd_bn >= BUDDY_SKD_BARS) break;
+        JsonObject b = v.as<JsonObject>();
+        if (b.isNull()) continue;
+        m->skd_bars[m->skd_bn].o = (float)(b["o"] | 0.0);
+        m->skd_bars[m->skd_bn].h = (float)(b["h"] | 0.0);
+        m->skd_bars[m->skd_bn].l = (float)(b["l"] | 0.0);
+        m->skd_bars[m->skd_bn].c = (float)(b["c"] | 0.0);
+        m->skd_bars[m->skd_bn].t = (uint32_t)(b["t"] | 0);
+        m->skd_bn++;
+      }
+    }
+    m->skd_on = true;
+    m->skd_seq++;
+    m->last_rx = millis();
+    return true;
+  }
+
   // hb = 心跳。它和 st 是同一个东西（bridge 的 MACHINE.wire() 换个 t 而已），
   // 只是电脑空闲时每 5 秒发一次，用来告诉设备"我还活着"。以前这里只认 st，
   // 于是电脑一闲下来屏就冻结在最后一帧、顶栏掉成 OFFLINE —— 明明一切正常。
@@ -170,16 +213,6 @@ bool proto_feed(const char *line, Buddy *m) {
       k++;
     }
     m->qn = k;
-  }
-
-  // 今日统计：可选。老桥接不发就保留上一轮，别把屏刷成全 0。
-  JsonObject ds = doc["ds"];
-  if (!ds.isNull()) {
-    m->day_tasks   = (uint16_t)(ds["t"] | 0);
-    m->day_secs    = (uint32_t)(ds["s"] | 0);
-    m->day_tools   = (uint16_t)(ds["c"] | 0);
-    m->day_longest = (uint32_t)(ds["l"] | 0);
-    m->day_on      = true;
   }
 
   // 股票快照：有 sk 才开页；p/pct 缺省用 NAN，UI 才能画 "—" 而不是 0.00。

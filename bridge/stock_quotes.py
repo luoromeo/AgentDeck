@@ -22,8 +22,16 @@ except Exception:
 DEFAULT_INDICES = ["sh000001", "sz399001"]
 # minute/query 常被腾讯 WAF 501；qt.gtimg.cn 是公开行情串，字段稳定、可批量。
 MINUTE_API = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={code}&r=0.1"
+DAY_API = (
+    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
+    "param={code},day,,,20,qfq"
+)
 QT_API = "https://qt.gtimg.cn/q={codes}"
 CODE_RE = re.compile(r"^(sh|sz)\d{6}$")
+# 480 宽图区：多于 ~120 点只浪费 JSON/堆；日K 规格约 20 根
+CHART_PTS_MAX = 120
+CHART_BARS = 20
+CHART_CACHE_TTL = 20.0  # 秒；连点同股别打爆腾讯
 
 _lock = threading.Lock()
 _cache: dict[str, Any] = {
@@ -32,8 +40,40 @@ _cache: dict[str, Any] = {
     "ts": 0,
     "stale": True,
 }
+# code+mode -> {at, frame}
+_chart_cache: dict[str, dict[str, Any]] = {}
 _stop = threading.Event()
 _thread: Optional[threading.Thread] = None
+
+
+def _http_get(url: str, timeout: float = 8.0) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 AgentDeck/0.3",
+            "Referer": "https://finance.qq.com/",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _hhmm_ok(t: int) -> bool:
+    """只要连续竞价时段的点（含开盘 09:30、收盘 15:00）。"""
+    return (930 <= t <= 1130) or (1300 <= t <= 1500)
+
+
+def _decimate(pts: list[list], limit: int) -> list[list]:
+    if len(pts) <= limit:
+        return pts
+    # 均匀抽稀，保留首尾
+    out = [pts[0]]
+    step = (len(pts) - 1) / (limit - 1)
+    for i in range(1, limit - 1):
+        out.append(pts[int(round(i * step))])
+    out.append(pts[-1])
+    return out
 
 
 def config_path() -> Path:
@@ -260,11 +300,183 @@ def fetch_one(code: str, timeout: float = 8.0) -> Optional[dict]:
     except Exception:
         pass
     url = MINUTE_API.replace("{code}", code)
-    req = urllib.request.Request(url, headers={"User-Agent": "AgentDeck/0.3"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as r:
-        raw = r.read().decode("utf-8", "replace")
+    raw = _http_get(url, timeout=timeout).decode("utf-8", "replace")
     return parse_minute_json(code, json.loads(raw))
+
+
+def parse_minute_series(code: str, doc: dict) -> dict[str, Any]:
+    """minute/query → {n,p,pct,prev,pts:[[hhmm,price],...]}；失败抛 ValueError。"""
+    code = validate_code(code)
+    if not doc or doc.get("code") != 0:
+        raise ValueError("minute bad code")
+    sd = (doc.get("data") or {}).get(code)
+    if not isinstance(sd, dict):
+        raise ValueError("minute missing data")
+    raw_pts = ((sd.get("data") or {}).get("data")) if isinstance(sd.get("data"), dict) else None
+    if not isinstance(raw_pts, list) or not raw_pts:
+        raise ValueError("minute empty")
+    pts: list[list] = []
+    for row in raw_pts:
+        # "0930 1510.00 479 72329000.00"
+        parts = str(row).split()
+        if len(parts) < 2:
+            continue
+        try:
+            t = int(parts[0])
+            price = float(parts[1])
+        except (TypeError, ValueError):
+            continue
+        if not _hhmm_ok(t):
+            continue
+        pts.append([t, round(price, 3)])
+    if not pts:
+        raise ValueError("minute no session pts")
+    pts = _decimate(pts, CHART_PTS_MAX)
+    name, price, pct, prev = code, pts[-1][1], None, None
+    qt = (sd.get("qt") or {}).get(code)
+    if isinstance(qt, list) and len(qt) > 4:
+        name = str(qt[1] or code)[:12]
+        try:
+            price = float(qt[3] or price)
+            prev = float(qt[4] or 0) or None
+        except (TypeError, ValueError):
+            pass
+        if len(qt) > 32 and qt[32] not in ("", None):
+            try:
+                pct = float(qt[32])
+            except (TypeError, ValueError):
+                pct = None
+    if pct is None and prev:
+        pct = (price - prev) / prev * 100.0
+    return {
+        "c": code,
+        "n": name,
+        "p": price,
+        "pct": pct,
+        "prev": prev,
+        "pts": pts,
+    }
+
+
+def parse_day_bars(code: str, doc: dict) -> dict[str, Any]:
+    """fqkline day → {n,p,pct,bars:[{o,h,l,c,t},...]} 最近 CHART_BARS 根。"""
+    code = validate_code(code)
+    if not doc or doc.get("code") != 0:
+        raise ValueError("day bad code")
+    sd = (doc.get("data") or {}).get(code)
+    if not isinstance(sd, dict):
+        raise ValueError("day missing data")
+    rows = sd.get("qfqday") or sd.get("day")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("day empty")
+    bars: list[dict[str, Any]] = []
+    for row in rows[-CHART_BARS:]:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        try:
+            # [date, open, close, high, low, vol]
+            o, c, h, l = float(row[1]), float(row[2]), float(row[3]), float(row[4])
+        except (TypeError, ValueError):
+            continue
+        t_s = str(row[0]).replace("-", "")[:8]
+        try:
+            t = int(t_s)
+        except ValueError:
+            t = 0
+        bars.append({
+            "o": round(o, 3), "h": round(h, 3), "l": round(l, 3),
+            "c": round(c, 3), "t": t,
+        })
+    if not bars:
+        raise ValueError("day no bars")
+    name, price, pct = code, bars[-1]["c"], None
+    qt = sd.get("qt")
+    # qt 有时是 list（同 minute），有时嵌在别的结构；能取就取
+    if isinstance(qt, dict):
+        qt = qt.get(code)
+    if isinstance(qt, list) and len(qt) > 4:
+        name = str(qt[1] or code)[:12]
+        try:
+            price = float(qt[3] or price)
+            prev = float(qt[4] or 0)
+            if prev:
+                pct = (price - prev) / prev * 100.0
+        except (TypeError, ValueError):
+            pass
+        if len(qt) > 32 and qt[32] not in ("", None):
+            try:
+                pct = float(qt[32])
+            except (TypeError, ValueError):
+                pass
+    return {"c": code, "n": name, "p": price, "pct": pct, "bars": bars}
+
+
+def chart_frame(code: str, mode: str = "m") -> dict[str, Any]:
+    """组装推给设备的 skd 帧；失败也回 err，让屏上有空态而不是干等。"""
+    try:
+        code = validate_code(code)
+    except ValueError as e:
+        return {"t": "skd", "c": str(code or ""), "n": "", "p": None, "pct": None,
+                "prev": None, "m": "m", "pts": [], "bars": [], "err": str(e)[:40]}
+    mode = "k" if str(mode).lower().startswith("k") else "m"
+    key = f"{code}:{mode}"
+    now = time.time()
+    with _lock:
+        hit = _chart_cache.get(key)
+        if hit and now - float(hit.get("at") or 0) < CHART_CACHE_TTL:
+            return dict(hit["frame"])
+
+    err = ""
+    n = code
+    p: Any = None
+    pct: Any = None
+    prev: Any = None  # 昨收：分时图 0 轴（同花顺以昨收为数据零值）
+    pts: list = []
+    bars: list = []
+    # 头价优先用列表缓存（盘中更快、且和列表一致）
+    snap = snapshot()
+    for row in list(snap.get("ix") or []) + list(snap.get("w") or []):
+        if isinstance(row, dict) and row.get("c") == code:
+            n = str(row.get("n") or n)[:12]
+            p = row.get("p")
+            pct = row.get("pct")
+            break
+    try:
+        if mode == "m":
+            raw = _http_get(MINUTE_API.replace("{code}", code))
+            series = parse_minute_series(code, json.loads(raw.decode("utf-8", "replace")))
+            pts = series["pts"]
+            n = series.get("n") or n
+            p = series.get("p") if series.get("p") is not None else p
+            pct = series.get("pct") if series.get("pct") is not None else pct
+            prev = series.get("prev")
+        else:
+            raw = _http_get(DAY_API.replace("{code}", code))
+            series = parse_day_bars(code, json.loads(raw.decode("utf-8", "replace")))
+            bars = series["bars"]
+            n = series.get("n") or n
+            p = series.get("p") if series.get("p") is not None else p
+            pct = series.get("pct") if series.get("pct") is not None else pct
+    except Exception as e:
+        err = f"{type(e).__name__}"[:40]
+        print(f"[stock] chart {key} failed: {e}", flush=True)
+
+    frame = {
+        "t": "skd",
+        "c": code,
+        "n": n,
+        "p": p,
+        "pct": pct,
+        "prev": prev,
+        "m": mode,
+        "pts": pts,
+        "bars": bars,
+        "err": err,
+    }
+    if not err:
+        with _lock:
+            _chart_cache[key] = {"at": now, "frame": dict(frame)}
+    return frame
 
 
 def _in_session(now: Optional[datetime] = None) -> bool:

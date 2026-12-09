@@ -325,10 +325,11 @@ class DeviceLink:
     断线不删记录、不清令牌——设备可能只是拔了电。连续失败就退避到 15 秒。
     """
 
-    def __init__(self, store: TokenStore, wire_fn, detail_fn=None) -> None:
+    def __init__(self, store: TokenStore, wire_fn, detail_fn=None, chart_fn=None) -> None:
         self.store = store
         self.wire_fn = wire_fn
         self.detail_fn = detail_fn          # sid -> 一帧 dt（设备点开详情时用）
+        self.chart_fn = chart_fn            # (code, mode) -> 一帧 skd
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="device-link", daemon=True)
         self._backoff: dict[str, float] = {}
@@ -384,11 +385,15 @@ class DeviceLink:
             if st != 200:
                 raise RuntimeError(f"HTTP {st}")
 
-            # 设备是纯 server，它想说"我要看详情"只能借这条回执。
-            # 回执里的 want 是一次性的：读到就回一帧 dt，读不到就算了。
+            # 设备是纯 server，它想说"我要看详情/分时"只能借这条回执。
+            # 回执里的 want 是一次性的：读到就回一帧 dt/skd，读不到就算了。
             want = body.get("want") if isinstance(body, dict) else None
-            if isinstance(want, dict) and want.get("k") == "d" and want.get("sid"):
-                self._send_detail(rec, str(want["sid"]))
+            if isinstance(want, dict):
+                k = want.get("k")
+                if k == "d" and want.get("sid"):
+                    self._send_detail(rec, str(want["sid"]))
+                elif k == "sk" and want.get("c"):
+                    self._send_chart(rec, str(want["c"]), str(want.get("m") or "m"))
 
             rec.online = True
             rec.last_error = ""
@@ -416,6 +421,20 @@ class DeviceLink:
                 return
             _post(f"http://{rec.host}:{rec.port}/api/state", fr,
                   token=rec.token, timeout=PUSH_TIMEOUT)
+        except Exception:
+            pass
+
+    def _send_chart(self, rec: DeviceRecord, code: str, mode: str) -> None:
+        """补一帧 skd（分时/日K）。拉腾讯可能要一两秒，失败屏上靠 err 空态。"""
+        if not self.chart_fn:
+            return
+        try:
+            fr = self.chart_fn(code, mode)
+            if not fr:
+                return
+            # 拉行情比普通推帧慢，单独放宽一点
+            _post(f"http://{rec.host}:{rec.port}/api/state", fr,
+                  token=rec.token, timeout=max(PUSH_TIMEOUT, 8.0))
         except Exception:
             pass
 

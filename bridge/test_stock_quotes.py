@@ -78,6 +78,47 @@ class TestStockQuotes(unittest.TestCase):
         self.assertAlmostEqual(got["sh600519"]["p"], 1518.80)
         self.assertAlmostEqual(got["sh600519"]["pct"], 1.12, places=2)
 
+    def test_parse_minute_series(self):
+        doc = {
+            "code": 0,
+            "data": {
+                "sh600519": {
+                    "data": {
+                        "data": [
+                            "0930 1510.00 1 1",
+                            "0931 1511.00 1 1",
+                            "1200 9999.00 1 1",  # 午休丢弃
+                            "1300 1512.00 1 1",
+                        ]
+                    },
+                    "qt": {
+                        "sh600519": [
+                            "1", "贵州茅台", "3", "1512.00", "1500.00",
+                        ] + ["0"] * 27 + ["0.80"]
+                    },
+                }
+            },
+        }
+        s = sq.parse_minute_series("sh600519", doc)
+        self.assertEqual(len(s["pts"]), 3)
+        self.assertEqual(s["pts"][0], [930, 1510.0])
+        self.assertEqual(s["n"], "贵州茅台")
+
+    def test_parse_day_bars(self):
+        rows = []
+        for i in range(25):
+            rows.append([f"2026-01-{i+1:02d}", "10", "11", "12", "9", "100"])
+        doc = {"code": 0, "data": {"sh600519": {"qfqday": rows}}}
+        s = sq.parse_day_bars("sh600519", doc)
+        self.assertEqual(len(s["bars"]), 20)
+        self.assertEqual(s["bars"][-1]["c"], 11.0)
+        self.assertEqual(s["bars"][-1]["t"], 20260125)
+
+    def test_chart_frame_err(self):
+        fr = sq.chart_frame("bad", "m")
+        self.assertEqual(fr["t"], "skd")
+        self.assertTrue(fr["err"])
+
 
 if __name__ == "__main__":
     unittest.main()
