@@ -20,7 +20,9 @@ except Exception:
     TZ_CN = timezone(timedelta(hours=8))
 
 DEFAULT_INDICES = ["sh000001", "sz399001"]
+# minute/query 常被腾讯 WAF 501；qt.gtimg.cn 是公开行情串，字段稳定、可批量。
 MINUTE_API = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={code}&r=0.1"
+QT_API = "https://qt.gtimg.cn/q={codes}"
 CODE_RE = re.compile(r"^(sh|sz)\d{6}$")
 
 _lock = threading.Lock()
@@ -113,10 +115,72 @@ def parse_minute_json(code: str, doc: dict) -> Optional[dict]:
     return {"c": code, "n": name[:12], "p": price, "pct": pct}
 
 
+def parse_qt_body(raw: bytes) -> dict[str, dict]:
+    """解析 qt.gtimg.cn 的 v_sh600519=\"1~名~码~现价~昨收~...\" 串。"""
+    out: dict[str, dict] = {}
+    text = raw.decode("gbk", "replace")
+    for line in text.split(";"):
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        left, right = line.split("=", 1)
+        code = left.replace("v_", "").strip().lower()
+        if not CODE_RE.match(code):
+            continue
+        # 去掉外层引号
+        right = right.strip().strip('"').strip("'")
+        parts = right.split("~")
+        if len(parts) < 5:
+            continue
+        try:
+            price = float(parts[3] or 0)
+            prev = float(parts[4] or 0)
+        except (TypeError, ValueError):
+            continue
+        pct = None
+        # 优先用接口自带涨跌幅（约在 32）；缺则用现价/昨收推
+        if len(parts) > 32 and parts[32] not in ("", None):
+            try:
+                pct = float(parts[32])
+            except (TypeError, ValueError):
+                pct = None
+        if pct is None and prev:
+            pct = (price - prev) / prev * 100.0
+        name = str(parts[1] or code)
+        out[code] = {"c": code, "n": name[:12], "p": price, "pct": pct}
+    return out
+
+
+def fetch_many(codes: list[str], timeout: float = 8.0) -> dict[str, dict]:
+    codes = [validate_code(c) for c in codes]
+    if not codes:
+        return {}
+    url = QT_API.replace("{codes}", ",".join(codes))
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 AgentDeck/0.3",
+            "Referer": "https://finance.qq.com/",
+        },
+    )
+    # 不走系统代理，避免 Clash 拐走腾讯域名
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
+        raw = r.read()
+    return parse_qt_body(raw)
+
+
 def fetch_one(code: str, timeout: float = 8.0) -> Optional[dict]:
+    code = validate_code(code)
+    # 先走 qt（批量同源）；minute/query 作兜底，WAF 通了还能用上
+    try:
+        got = fetch_many([code], timeout=timeout)
+        if code in got:
+            return got[code]
+    except Exception:
+        pass
     url = MINUTE_API.replace("{code}", code)
     req = urllib.request.Request(url, headers={"User-Agent": "AgentDeck/0.3"})
-    # 不走系统代理，避免 Clash 拐走腾讯域名
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as r:
         raw = r.read().decode("utf-8", "replace")
@@ -134,25 +198,31 @@ def _in_session(now: Optional[datetime] = None) -> bool:
 
 def refresh_once() -> None:
     cfg = load_config()
+    codes = list(cfg["indices"]) + list(cfg["watch"])
+    got: dict[str, dict] = {}
+    try:
+        got = fetch_many(codes)
+    except Exception as e:
+        print(f"[stock] qt fetch failed: {type(e).__name__}: {e}", flush=True)
+        # 批量挂了再逐只兜底（含 minute/query）
+        for c in codes:
+            try:
+                q = fetch_one(c)
+                if q:
+                    got[c] = q
+            except Exception:
+                pass
     ix_out, w_out = [], []
     ok_any = False
     for c in cfg["indices"]:
-        q = None
-        try:
-            q = fetch_one(c)
-        except Exception:
-            q = None
+        q = got.get(c)
         if q:
             ok_any = True
             ix_out.append(q)
         else:
             ix_out.append({"c": c, "n": c, "p": None, "pct": None})
     for c in cfg["watch"]:
-        q = None
-        try:
-            q = fetch_one(c)
-        except Exception:
-            q = None
+        q = got.get(c)
         if q:
             ok_any = True
             w_out.append(q)
