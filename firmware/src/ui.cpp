@@ -1177,8 +1177,8 @@ static void stocks_paint(const Buddy *m) {
   if (!m || !m->sk_on) {
     for (int i = 0; i < 2; i++) {
       lv_label_set_text(sk_ix_name[i], i == 0 ? "上证指数" : "深证成指");
-      lv_label_set_text(sk_ix_price[i], "—");
-      lv_label_set_text(sk_ix_pct[i], "—");
+      lv_label_set_text(sk_ix_price[i], "-");   // Montserrat 无破折号
+      lv_label_set_text(sk_ix_pct[i], "-");
       lv_obj_set_style_text_color(sk_ix_price[i], lv_color_hex(C_DIM), 0);
       lv_obj_set_style_text_color(sk_ix_pct[i], lv_color_hex(C_DIM), 0);
     }
