@@ -237,9 +237,10 @@ let ui = {
   // 配对：设备是申请方。scan 找电脑，key 输电脑上显示的 6 位码。
   pairMode: 'scan', scanning: true, hosts: [], sel: -1, code: '', pairMsg: '',
   ap: false,
+  // 演示占位：别写成真实家/公司 SSID 或本机主机名（截图会进公开仓库）
   ip: '192.168.1.42',
-  ssid: 'home-5g', rssi: '-52 dBm',
-  batt: '82%', client: 'DESKTOP-8KQ',
+  ssid: 'Demo-Home', rssi: '-52 dBm',
+  batt: '82%', client: 'DESKTOP-DEMO',
   bright: 180,
 };
 ui.page = visIndex(layout.home);
@@ -253,7 +254,7 @@ let battPct = 78, battChg = false;
   if (q.get('unpaired') === '1') {
     ui.paired = false;
     ui.scanning = false;
-    ui.hosts = [{ name: 'DESKTOP-8KQ', ip: '192.168.5.6' }];
+    ui.hosts = [{ name: 'DESKTOP-DEMO', ip: '192.168.1.10' }];
     presetPair = true;
   }
   // 已配对无网门禁（对齐固件 pan_nowifi）
@@ -265,7 +266,7 @@ let battPct = 78, battChg = false;
   if (q.get('pair') === 'key') {
     ui.paired = false;
     ui.scanning = false;
-    ui.hosts = [{ name: 'DESKTOP-8KQ', ip: '192.168.5.6' }];
+    ui.hosts = [{ name: 'DESKTOP-DEMO', ip: '192.168.1.10' }];
     ui.sel = 0;
     ui.pairMode = 'key';
     ui.code = '757';
@@ -432,7 +433,7 @@ function drawScan() {
 
   // 对齐固件 sc_wifi：有没有网必须一眼能看出来
   const wifiLine = ui.sta
-    ? ('WiFi · ' + (ui.ssid || 'office') + ' · ' + (ui.ip || '192.168.1.x'))
+    ? ('WiFi · ' + (ui.ssid || 'Demo-Home') + ' · ' + (ui.ip || '192.168.1.x'))
     : 'WiFi off · tap setup below';
   txt(wifiLine, 17, 56, 9, ui.sta ? '#F5F5F5' : '#F59E0B');
 
@@ -1294,7 +1295,7 @@ function fakeScan() {
   ui.hosts = [];
   ui.sel = -1;
   setTimeout(() => {
-    ui.hosts = [{ name: 'DESKTOP-8KQ', ip: '192.168.5.6' }];
+    ui.hosts = [{ name: 'DESKTOP-DEMO', ip: '192.168.1.10' }];
     ui.scanning = false;
   }, 1200);
 }

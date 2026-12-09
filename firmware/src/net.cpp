@@ -299,6 +299,7 @@ static void ap_on() {
   WiFi.mode(WIFI_AP_STA);
   uint8_t mac[6];
   WiFi.macAddress(mac);
+  // SoftAP 名/口令会写进 setup.md；改口令必须同步文档，别再写成「无密码」
   snprintf(info.ap_ssid, sizeof(info.ap_ssid), "Deck-%02X%02X", mac[4], mac[5]);
   WiFi.softAP(info.ap_ssid, "buddy1234");
   info.ap = true;

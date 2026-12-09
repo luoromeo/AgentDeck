@@ -5,9 +5,17 @@
 一块 2.16" 桌面小屏，把电脑上三个 AI（Cursor / WorkBuddy / DeepSeek Harness）
 在干什么、额度还剩多少摊在桌角，顺带 A 股行情和喝水提醒。
 
-硬件是微雪 ESP32 + AMOLED 480×480；电脑端是 Windows 桌面应用（桥接默认
-`8788`），**主动把状态推给设备**——设备是纯 HTTP server，不反连电脑，所以休眠 /
-换网络不会在屏上留下「永久连不上」。
+**硬件**（微雪 Waveshare，两款固件不可互换）：
+
+| 板型 | 丝印 | 本仓库 env | 说明 |
+|---|---|---|---|
+| [ESP32-C6-Touch-AMOLED-2.16](https://www.waveshare.com/esp32-c6-touch-amoled-2.16.htm) | **C6** | `amoled216` | 默认目标；无 PSRAM |
+| [ESP32-S3-Touch-AMOLED-2.16](https://www.waveshare.com/esp32-s3-touch-amoled-2.16.htm) | **S3** | `amoled216s3` | 双麦款；8MB PSRAM |
+
+都是 480×480 QSPI AMOLED（CO5300）+ 电容触摸。Wiki：[C6](https://docs.waveshare.net/ESP32-C6-Touch-AMOLED-2.16/) · [S3](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-2.16)。
+
+电脑端是 Windows 桌面应用（桥接默认 `8788`），**主动把状态推给设备**——设备是纯
+HTTP server，不反连电脑，所以休眠 / 换网络不会在屏上留下「永久连不上」。
 
 > **管理在应用、设备只展示**：自选、页序、home、喝水间隔都在电脑上改；
 > 设备保留配对、WiFi、亮度、点一下 OTA、Forget WiFi、Reboot。
@@ -26,7 +34,8 @@
 
 ## 5 分钟上手（Release）
 
-适合：有板子、想先跑起来。只要 Windows 10/11 x64、USB-C **数据线**、同一局域网。
+适合：手里已有上面两款板之一、想先跑起来。还要 Windows 10/11 x64、USB-C **数据线**、
+同一局域网（2.4GHz Wi‑Fi）。
 
 ### 1. 下载
 
@@ -35,15 +44,15 @@
 | 文件 | 用途 |
 |---|---|
 | `*-windows-x64.zip` | 电脑端（整包解压后运行 **`Deck.exe`**） |
-| `*-firmware-amoled216-c6.bin` | 丝印 **C6** 的板 |
-| `*-firmware-amoled216s3.bin` | 丝印 **S3** 的板（双麦款） |
+| `*-firmware-amoled216-c6.bin` | **ESP32-C6-Touch-AMOLED-2.16**（丝印 C6） |
+| `*-firmware-amoled216s3.bin` | **ESP32-S3-Touch-AMOLED-2.16**（丝印 S3，双麦） |
 
-两块板长得像，固件**不可互换**——先看丝印再下 bin。  
+两块板外形几乎一样，固件**不可互换**——先看丝印再下 bin。  
 （`v0.3.1` 的 zip 里若仍是旧名 `AgentDeck.exe`，用下一版 Release；从源码 `bridge\pack.cmd` 打出来已是 `Deck.exe`。）
 
 ### 2. 首次 USB 刷固件
 
-板子要进下载模式：**按住 BOOT → 点一下 RESET → 松开 BOOT**。设备管理器里应出现
+进下载模式：**按住 BOOT → 点一下 RESET → 松开 BOOT**。设备管理器里应出现
 `COMx`（没有口多半是「只供电」的线）。
 
 本机已装 Python + `esptool` 时（没有就 `pip install esptool`）：

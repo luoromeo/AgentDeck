@@ -653,7 +653,7 @@ POST /pair/claim  码 000000           → 401 invalid_code
 POST /pair/claim  码 757713           → ok，token cb_AABBCCDD.1c…，pc "DEMO-PC"
 GET  /devices                         → 列表出现 AgentDeck-AABBCCDD @ 127.0.0.1:80
 GET  /pair/code                       → 647320（配对成功即换码）
-UDP  127.0.0.1:8790 "CB_FIND_V1"      → {name: DEMO-PC, ip: 192.168.5.6, port: 8788}
+UDP  127.0.0.1:8790 "CB_FIND_V1"      → {name: DEMO-PC, ip: 192.168.1.10, port: 8788}
 ```
 
 顺手修了一个真 bug：设备被删掉后，推送线程手里的旧 `DeviceRecord` 会在下一轮失败时
@@ -895,7 +895,7 @@ Free 账号实测：`totalSpend=100`（$1.00）、`includedSpend=0`、`bonusSpen
 **`bridge/device_check.py`**：零依赖的设备体检，刷机前后都能跑。
 
 ```
-python bridge/device_check.py --host 192.168.5.xxx --port 80 --token ad_xxx
+python bridge/device_check.py --host 192.168.1.xxx --port 80 --token ad_xxx
 ```
 
 11 项检查：hello 的 8 个字段、名字前缀、`paired` 是布尔、`batt` 落在 0..101、未知端点 404、
@@ -1360,7 +1360,7 @@ if (strcmp(type, "st") != 0 && strcmp(type, "hb") != 0) return false;
 [ui] serial link up -> quota page
 ```
 
-只推一帧 `{"t":"hb",...}` 就触发了自动跳页，说明 `hb` 已经走通整条链路。设备同时已经连上 WiFi（`[net] sta up 192.168.5.46`、`[wx] ntp ok 17:10`），但**还没有配对令牌**（NVS 里的 `th` 为空），所以现在走的是 USB 串口这条链路，不经过 `/api/state` 的令牌校验。
+只推一帧 `{"t":"hb",...}` 就触发了自动跳页，说明 `hb` 已经走通整条链路。设备同时已经连上 WiFi（`[net] sta up 192.168.1.46`、`[wx] ntp ok 17:10`），但**还没有配对令牌**（NVS 里的 `th` 为空），所以现在走的是 USB 串口这条链路，不经过 `/api/state` 的令牌校验。
 
 ---
 
@@ -1484,7 +1484,7 @@ PWR 那颗键归 AXP2101：接电即开机、长按断电、单击开机，固�
 
 ```
 [pwr] pmu=1 key=1                       ← PMU 在、KEY 悬空为高，没误触发长按
-[ota] manual trigger http://192.168.5.6:8788/fw.bin
+[ota] manual trigger http://192.168.1.10:8788/fw.bin
 [ota] GET 200 len 4201568
 [ota] ok -> restart
 # 重启后 dump 设置页：Update firmware / up to date（NVS 里的 otv 对上了）

@@ -8,7 +8,7 @@
 mirror 假板子（mock_device.py）时用它是回归；刷到真板子之后用它做验收：
 
     python device_check.py --host 127.0.0.1 --port 8808              # 只查不需要令牌的
-    python device_check.py --host 192.168.5.42 --token ad_dev_xxx…   # 令牌可查的项也查
+    python device_check.py --host 192.168.1.42 --token ad_dev_xxx…   # 令牌可查的项也查
 
 --token 从哪里来：电脑上的 `%APPDATA%\\AgentDeck\\devices.json`，或者配对成功的
 那一刻日志里会打印前 12 位。查 `/api/state` 必须带它。

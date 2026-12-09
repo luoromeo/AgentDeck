@@ -16,7 +16,7 @@
 所以设备是申请方，这个脚本要主动把码交给电脑：
 
     python mock_device.py --claim 123456                  # 电脑上显示的 6 位
-    python mock_device.py --claim 123456 --pc 192.168.5.6:8788
+    python mock_device.py --claim 123456 --pc 192.168.1.10:8788
 
 和真板子的差别只有一个：屏幕是控制台文字。
 
