@@ -47,7 +47,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 VERSION = "0.3.1"      # 与固件 BUDDY_FW_VERSION 同步
 
 W_BASE = 840
-H_BASE = 526
+H_BASE = 606  # +80：给 STOCKS 卡留位，避免底栏被裁切
 
 LOG_PATH = Path(os.environ.get("APPDATA", str(Path.home()))) / "AgentDeck" / "app.log"
 
@@ -312,6 +312,32 @@ class AgentDeckApp:
         self.dev_body = tk.Frame(devcard, bg=CARD)
         self.dev_body.pack(fill="x", padx=p(20), pady=p(10))
 
+        # ---- 自选股：写 bridge /stocks → %APPDATA%\AgentDeck\stocks.json
+        tk.Label(wrap, text="STOCKS", bg=BG, fg=DIM, font=(F_UI, 9)).pack(
+            anchor="w", pady=(p(12), p(4)))
+        scard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        scard.pack(fill="x")
+        self.lb_stock_ix = tk.Label(
+            scard, text="上证 sh000001 · 深成 sz399001",
+            bg=CARD, fg=MUTED, font=(F_UI, 10), anchor="w")
+        self.lb_stock_ix.pack(fill="x", padx=p(20), pady=(p(10), p(4)))
+        self.stock_list = tk.Listbox(
+            scard, height=3, bg=CARD2, fg=TEXT, selectbackground=BLUE,
+            selectforeground="#ffffff", highlightthickness=0, relief="flat",
+            font=(mono, 11), activestyle="none")
+        self.stock_list.pack(fill="x", padx=p(20), pady=(0, p(6)))
+        srow = tk.Frame(scard, bg=CARD)
+        srow.pack(fill="x", padx=p(20), pady=(0, p(10)))
+        self.ent_stock = tk.Entry(
+            srow, bg=CARD2, fg=TEXT, insertbackground=TEXT,
+            relief="flat", font=(mono, 11), width=14)
+        self.ent_stock.pack(side="left", ipady=p(4), padx=(0, p(8)))
+        self.ent_stock.insert(0, "sh600519")
+        self._button(srow, "添加", self.do_stock_add).pack(side="left")
+        self._button(srow, "删除", self.do_stock_remove).pack(side="left", padx=(p(8), 0))
+        self.lb_stock_msg = tk.Label(scard, text="", bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w")
+        self.lb_stock_msg.pack(fill="x", padx=p(20), pady=(0, p(8)))
+
         # ---- 按钮
         brow = tk.Frame(wrap, bg=BG)
         brow.pack(fill="x", pady=(p(16), 0))
@@ -337,6 +363,50 @@ class AgentDeckApp:
         b.bind("<Enter>", lambda e: b.config(bg=hover))
         b.bind("<Leave>", lambda e: b.config(bg=bg))
         return b
+
+    # ------------------------------------------------------------------ 股票
+    def do_stock_add(self) -> None:
+        code = (self.ent_stock.get() or "").strip()
+        if not code:
+            self.lb_stock_msg.config(text="先填代码，如 sh600519", fg=AMBER)
+            return
+        res = http_post("/stocks", {"add": code}, timeout=12.0)
+        if not res or not res.get("ok"):
+            msg = (res or {}).get("msg") if isinstance(res, dict) else None
+            self.lb_stock_msg.config(text=msg or "添加失败（桥接未响应？）", fg=RED)
+            return
+        self.ent_stock.delete(0, "end")
+        self.lb_stock_msg.config(text=f"已添加 {code.lower()}", fg=GREEN)
+        self._render_stocks(res.get("config") or {})
+
+    def do_stock_remove(self) -> None:
+        sel = self.stock_list.curselection()
+        if not sel:
+            self.lb_stock_msg.config(text="先选中一行再删", fg=AMBER)
+            return
+        code = self.stock_list.get(sel[0]).split()[0]
+        res = http_post("/stocks", {"remove": code}, timeout=12.0)
+        if not res or not res.get("ok"):
+            msg = (res or {}).get("msg") if isinstance(res, dict) else None
+            self.lb_stock_msg.config(text=msg or "删除失败", fg=RED)
+            return
+        self.lb_stock_msg.config(text=f"已删除 {code}", fg=GREEN)
+        self._render_stocks(res.get("config") or {})
+
+    def _render_stocks(self, cfg: dict[str, Any]) -> None:
+        watch = cfg.get("watch") or []
+        ix = cfg.get("indices") or ["sh000001", "sz399001"]
+        # 指数只读展示；真正可改的是下面 listbox 的自选
+        label = " · ".join(ix[:2]) if ix else "—"
+        if len(ix) >= 2:
+            label = f"上证 {ix[0]} · 深成 {ix[1]}"
+        self.lb_stock_ix.config(text=label)
+        cur = list(self.stock_list.get(0, "end"))
+        if cur == list(watch):
+            return
+        self.stock_list.delete(0, "end")
+        for c in watch:
+            self.stock_list.insert("end", c)
 
     # ------------------------------------------------------------------ 动作
     def copy_url(self, url: str) -> None:
@@ -478,6 +548,10 @@ class AgentDeckApp:
             self.lb_left.config(text="", fg=MUTED)
             self.lb_dev_n.config(text="")
             self._render_devices([])
+
+        stocks = http_json("/stocks")
+        if stocks and isinstance(stocks.get("config"), dict):
+            self._render_stocks(stocks["config"])
 
     def _render_devices(self, devs: list[dict[str, Any]]) -> None:
         tk = self.tk
