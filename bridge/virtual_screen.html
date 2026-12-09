@@ -668,12 +668,13 @@ function drawStocks() {
   for (let i = 0; i < 2; i++) {
     const r = ix[i] || {};
     const x = QX + i * colW;
-    const colR = x + colW - 2;
     stxt(r.n || r.c || '—', x, 30, 16, '#6B7280');
     const col = skPctCol(r.pct);
-    // 半列 ~206：价94 + 间隙6 + %100，跟固件一致
-    stxt(skFmtPrice(r.p), colR - 100 - 6, 64, 24, col, 'right', 600);
-    stxt(skFmtPct(r.pct), colR, 64, 24, col, 'right');
+    const price = skFmtPrice(r.p);
+    // 指数：价+% 左起紧贴（跟固件 paint 里按字宽定位一致）
+    stxt(price, x, 64, 24, col, 'left', 600);
+    font(24, 600);
+    stxt(skFmtPct(r.pct), x + g.measureText(price).width + 8, 64, 24, col, 'left');
   }
   if (sk.stale) stxt('延时', QR - 8, 30, 14, '#F59E0B', 'right');
   g.fillStyle = 'rgba(255,255,255,.06)';
