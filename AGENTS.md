@@ -6,7 +6,7 @@
 ## 这是什么
 
 一块 480×480 的桌面小屏（ESP32-C6/S3 + LVGL 8.4），显示电脑上三个 AI agent
-（Cursor / WorkBuddy / DeepSeek Harness）在干什么、额度还剩多少，外加番茄钟和喝水提醒。
+（Cursor / WorkBuddy / DeepSeek Harness）在干什么、额度还剩多少，外加 A 股行情和喝水提醒。
 电脑端是 Python 桌面应用（tkinter 窗口 + HTTP 桥接，端口 `8788`）。
 
 ## 语言与风格
@@ -128,7 +128,7 @@ storages），所以"在屏幕上点头就批准"需要绕路（推前台/发按
 
 ## 页面顺序（tileview 的列号）
 
-`ui.h`：`WATER 0 / POMO 1 / QUOTA 2 / TASKS 3 / STATS 4 / DEVICES 5 / SETTINGS 6`，配对页 `9`。
+`ui.h`：`WATER 0 / STOCKS 1 / QUOTA 2 / TASKS 3 / STATS 4 / DEVICES 5 / SETTINGS 6`，配对页 `9`。
 改顺序只需改 `ui.h`（跳转全用符号名），但要同步 `virtual_screen.html` 的页码边界与
 `PAGE_NAME` 数组、以及每页的 `dots(7, idx)`。
 
@@ -155,5 +155,5 @@ $base = "file:///<repo>/bridge/virtual_screen.html"
   "$base?page=2&fake=1&shot=1"
 ```
 
-页码：0 Water / 1 Pomodoro / 2 Quota / 3 Tasks / 4 Stats / 5 Devices / 6 Settings，
-另外 `&pomo=run` 看正计时、`&cups=3` 定杯数。
+页码：0 Water / 1 Stocks / 2 Quota / 3 Tasks / 4 Stats / 5 Devices / 6 Settings，
+另外 `&cups=3` 定杯数。
