@@ -28,12 +28,14 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -322,7 +324,9 @@ class AgentDeckApp:
         self.dev_body.pack(fill="x", padx=p(20), pady=p(10))
 
         # ---- 自选股：写 bridge /stocks → %APPDATA%\AgentDeck\stocks.json
-        # 顶部两行指数固定；listbox 才是自选。别把指数行画得像可删项。
+        # 顶部指数固定；输入按代码/名称搜本地池（对齐 dsh-stock-watch），点选添加。
+        self._stock_search_after = None
+        self._stock_hits: list[dict[str, str]] = []
         tk.Label(wrap, text="STOCKS", bg=BG, fg=DIM, font=(F_UI, 9)).pack(
             anchor="w", pady=(p(12), p(4)))
         scard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
@@ -339,15 +343,24 @@ class AgentDeckApp:
             font=(mono, 11), activestyle="none")
         self.stock_list.pack(fill="x", padx=p(20), pady=(0, p(6)))
         srow = tk.Frame(scard, bg=CARD)
-        srow.pack(fill="x", padx=p(20), pady=(0, p(10)))
+        srow.pack(fill="x", padx=p(20), pady=(0, p(4)))
         self.ent_stock = tk.Entry(
             srow, bg=CARD2, fg=TEXT, insertbackground=TEXT,
-            relief="flat", font=(mono, 11), width=14)
-        self.ent_stock.pack(side="left", ipady=p(4), padx=(0, p(8)))
+            relief="flat", font=(mono, 11), width=18)
+        self.ent_stock.pack(side="left", ipady=p(4), padx=(0, p(8)), fill="x", expand=True)
+        self.ent_stock.bind("<KeyRelease>", self._on_stock_query)
+        self.ent_stock.bind("<Return>", lambda e: self.do_stock_add())
         self._button(srow, "添加", self.do_stock_add).pack(side="left")
         self._button(srow, "删除", self.do_stock_remove).pack(side="left", padx=(p(8), 0))
+        self.stock_hits = tk.Listbox(
+            scard, height=4, bg=CARD2, fg=TEXT, selectbackground=BLUE,
+            selectforeground="#ffffff", highlightthickness=0, relief="flat",
+            font=(mono, 10), activestyle="none")
+        self.stock_hits.pack(fill="x", padx=p(20), pady=(0, p(4)))
+        self.stock_hits.bind("<Double-Button-1>", lambda e: self.do_stock_add_hit())
+        self.stock_hits.bind("<Return>", lambda e: self.do_stock_add_hit())
         self.lb_stock_msg = tk.Label(
-            scard, text="填 6 位代码即可，如 002428 / 600519",
+            scard, text="输入代码或名称搜索，双击候选添加",
             bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w")
         self.lb_stock_msg.pack(fill="x", padx=p(20), pady=(0, p(8)))
 
@@ -378,11 +391,65 @@ class AgentDeckApp:
         return b
 
     # ------------------------------------------------------------------ 股票
+    def _on_stock_query(self, _event=None) -> None:
+        # 200ms 防抖：跟 dsh-stock-watch 一样，打字过程中别每键打一次盘
+        if self._stock_search_after is not None:
+            try:
+                self.root.after_cancel(self._stock_search_after)
+            except Exception:
+                pass
+        self._stock_search_after = self.root.after(200, self._run_stock_search)
+
+    def _run_stock_search(self) -> None:
+        self._stock_search_after = None
+        q = (self.ent_stock.get() or "").strip()
+        self.stock_hits.delete(0, "end")
+        self._stock_hits = []
+        if not q:
+            return
+        res = http_json(f"/stocks?q={urllib.parse.quote(q)}", timeout=2.0)
+        rows = (res or {}).get("rows") if isinstance(res, dict) else None
+        if not isinstance(rows, list):
+            self.lb_stock_msg.config(text="搜索失败（桥接未响应？）", fg=RED)
+            return
+        watch = set((res.get("config") or {}).get("watch") or [])
+        self._stock_hits = [r for r in rows if isinstance(r, dict) and r.get("code")]
+        for r in self._stock_hits:
+            code = r["code"]
+            name = r.get("name") or ""
+            mark = "  ·已添加" if code in watch else ""
+            self.stock_hits.insert("end", f"{code}  {name}{mark}")
+        if not self._stock_hits:
+            self.lb_stock_msg.config(text=f"没有匹配「{q}」", fg=AMBER)
+        else:
+            self.lb_stock_msg.config(
+                text=f"{len(self._stock_hits)} 条候选，双击添加", fg=DIM)
+
+    def do_stock_add_hit(self) -> None:
+        sel = self.stock_hits.curselection()
+        if not sel or sel[0] >= len(self._stock_hits):
+            self.lb_stock_msg.config(text="先在候选里选一条", fg=AMBER)
+            return
+        code = self._stock_hits[sel[0]]["code"]
+        self._stock_add_code(code)
+
     def do_stock_add(self) -> None:
+        # 有选中候选优先点选；否则按输入框当代码加（仍支持手填 6 位）
+        sel = self.stock_hits.curselection()
+        if sel and sel[0] < len(self._stock_hits):
+            self.do_stock_add_hit()
+            return
         code = (self.ent_stock.get() or "").strip()
         if not code:
-            self.lb_stock_msg.config(text="先填代码，如 002428 或 sz002428", fg=AMBER)
+            self.lb_stock_msg.config(text="输入代码或名称搜索，或选中候选添加", fg=AMBER)
             return
+        # 输入的是名称而非代码时，自动取第一条命中
+        if not re.fullmatch(r"(?i)(sh|sz)?\d{6}", code) and self._stock_hits:
+            self._stock_add_code(self._stock_hits[0]["code"])
+            return
+        self._stock_add_code(code)
+
+    def _stock_add_code(self, code: str) -> None:
         res = http_post("/stocks", {"add": code}, timeout=12.0)
         if not res or not res.get("ok"):
             msg = (res or {}).get("msg") if isinstance(res, dict) else None
@@ -394,6 +461,8 @@ class AgentDeckApp:
         except Exception:
             shown = code
         self.ent_stock.delete(0, "end")
+        self.stock_hits.delete(0, "end")
+        self._stock_hits = []
         self.lb_stock_msg.config(text=f"已添加 {shown}", fg=GREEN)
         self._render_stocks(cfg)
 
@@ -420,12 +489,26 @@ class AgentDeckApp:
         else:
             label = "顶部指数（固定）—"
         self.lb_stock_ix.config(text=label)
+        # 自选展示「代码 名称」，方便对照屏幕
+        names = {}
+        for c in watch:
+            names[c] = c
+        try:
+            for c in watch:
+                hits = stock_quotes.search_stocks(c[-6:], limit=5)
+                for h in hits:
+                    if h.get("code") == c:
+                        names[c] = f"{c}  {h.get('name') or ''}".rstrip()
+                        break
+        except Exception:
+            pass
+        lines = [names.get(c, c) for c in watch]
         cur = list(self.stock_list.get(0, "end"))
-        if cur == list(watch):
+        if cur == lines:
             return
         self.stock_list.delete(0, "end")
-        for c in watch:
-            self.stock_list.insert("end", c)
+        for line in lines:
+            self.stock_list.insert("end", line)
 
     # ------------------------------------------------------------------ 动作
     def copy_url(self, url: str) -> None:

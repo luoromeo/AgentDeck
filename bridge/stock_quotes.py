@@ -42,18 +42,90 @@ def config_path() -> Path:
 
 
 def validate_code(code: str) -> str:
-    """接受 sh600519 / sz000001；纯 6 位按沪深规则自动补前缀（6→sh，0/3→sz）。"""
+    """接受 sh600519 / sz000001；纯 6 位按沪深规则自动补前缀。
+
+    对齐 dsh-stock-watch：0/3/1→sz，6/5→sh（含 ETF）。
+    """
     c = (code or "").strip().lower()
     if re.fullmatch(r"\d{6}", c):
-        if c[0] in ("0", "3"):
+        if c[0] in ("0", "1", "3"):
             c = "sz" + c
-        elif c[0] == "6":
+        elif c[0] in ("5", "6"):
             c = "sh" + c
         else:
             raise ValueError("6 位代码无法判断市场，请写成 sh/sz + 6 位")
     if not CODE_RE.match(c):
         raise ValueError("代码格式：sh600519 / sz000001，或直接填 6 位")
     return c
+
+
+# 本地 A 股 / ETF 池（来自 dsh-stock-watch），按代码或名称子串搜；懒加载一次。
+_POOL: Optional[list[dict[str, str]]] = None
+_POOL_LOCK = threading.Lock()
+SEARCH_LIMIT = 50
+
+
+def _pool_path(name: str) -> Path:
+    return Path(__file__).resolve().parent / "data" / name
+
+
+def _load_pool_file(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        data = json.loads(text)
+    except Exception:
+        return []
+    out: list[dict[str, str]] = []
+    if not isinstance(data, list):
+        return out
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("code") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if not code:
+            continue
+        out.append({"code": code, "name": name})
+    return out
+
+
+def stock_pool() -> list[dict[str, str]]:
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is not None:
+            return _POOL
+        # A 股在前、ETF 随后——跟 dsh-stock-watch 搜索顺序一致
+        rows = _load_pool_file(_pool_path("a_stocks.json"))
+        rows.extend(_load_pool_file(_pool_path("etf_stocks.json")))
+        _POOL = rows
+        return _POOL
+
+
+def search_stocks(q: str, limit: int = SEARCH_LIMIT) -> list[dict[str, str]]:
+    """代码/名称子串匹配，返回 [{code: sh600519, name: ...}]，最多 limit 条。"""
+    needle = (q or "").strip().lower()
+    if not needle:
+        return []
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for s in stock_pool():
+        raw = s["code"]
+        name = s.get("name") or ""
+        if needle not in raw.lower() and needle not in name.lower():
+            continue
+        try:
+            code = validate_code(raw)
+        except ValueError:
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        rows.append({"code": code, "name": name})
+        if len(rows) >= limit:
+            break
+    return rows
 
 
 def load_config() -> dict:
