@@ -408,7 +408,7 @@ void buddy_forget_wifi() {
 // ---------------------------------------------------------------------------
 static void link_text(const char *s) {
   Serial.println();
-  Serial.println("  AgentDeck · AMOLED 2.16");
+  Serial.println("  Deck · AMOLED 2.16");
   Serial.printf("  %s\n", s);
   Serial.println("  waiting for bridge frames on USB CDC");
   Serial.println();

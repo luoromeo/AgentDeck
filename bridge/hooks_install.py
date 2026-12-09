@@ -263,7 +263,7 @@ def status() -> int:
     lnk = startup_lnk()
     print(f"开机自启   : {'已启用' if lnk.exists() else '未启用'}  {lnk}")
     pe = packed_exe()
-    print(f"打包 exe   : {'存在  ' + str(pe) if pe else '未打包  跑 bridge\\pack.cmd'}")
+    print(f"打包 exe   : {'存在  ' + str(pe) if pe else '未打包  跑 bridge\\pack.cmd → dist\\Deck\\Deck.exe'}")
     return 0
 
 
@@ -274,9 +274,11 @@ def startup_lnk() -> Path:
 
 
 def packed_exe() -> Path | None:
-    """优先用打包好的 AgentDeck.exe，避免开机还依赖本机 Python。"""
+    """优先用打包好的 Deck.exe，避免开机还依赖本机 Python。"""
     cands = [
-        BRIDGE_DIR / "dist" / "AgentDeck" / "AgentDeck.exe",
+        BRIDGE_DIR / "dist" / "Deck" / "Deck.exe",
+        BRIDGE_DIR / "dist" / "AgentDeck" / "AgentDeck.exe",  # 旧包名兼容
+        BRIDGE_DIR / "Deck.exe",
         BRIDGE_DIR / "AgentDeck.exe",
     ]
     for p in cands:

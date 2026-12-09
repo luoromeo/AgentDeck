@@ -818,7 +818,7 @@ static lv_obj_t *build_clock() {
   lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_event_cb(p, clock_tap_cb, LV_EVENT_CLICKED, NULL);
 
-  mk_label(p, &lv_font_montserrat_20, C_TEXT, "AgentDeck", HEAD_X, 26);
+  mk_label(p, &lv_font_montserrat_20, C_TEXT, "Deck", HEAD_X, 26);
 
   // 右上角：不是 LIVE，是"没人连着我"
   lv_obj_t *pill = lv_obj_create(p);
@@ -2672,7 +2672,7 @@ static lv_obj_t *build_settings(lv_obj_t *parent) {
   lv_obj_set_style_pad_all(about, 0, 0);
   lv_obj_clear_flag(about, LV_OBJ_FLAG_SCROLLABLE);
 
-  mk_label(about, &lv_font_montserrat_26, C_TEXT, "AgentDeck", 22, 18);
+  mk_label(about, &lv_font_montserrat_26, C_TEXT, "Deck", 22, 18);
   mk_label(about, &lv_font_montserrat_22, C_TEXT,
            "firmware " BUDDY_FW_VERSION, 22, 58);
   mk_label(about, &lv_font_montserrat_22, C_TEXT,
@@ -3123,7 +3123,7 @@ static lv_obj_t *build_pair(lv_obj_t *parent) {
   lv_obj_set_width(sc_status, 412);
 
   sc_empty = mk_label(pr_scan, font_mix_16(), C_MUTED,
-                      "open AgentDeck on the PC\nsame WiFi · then Scan again", 34, 220);
+                      "open Deck on the PC\nsame WiFi · then Scan again", 34, 220);
   lv_obj_set_width(sc_empty, 412);
   lv_obj_set_style_text_align(sc_empty, LV_TEXT_ALIGN_CENTER, 0);
   show(sc_empty, false);
@@ -3704,7 +3704,7 @@ void ui_tick(const Buddy *m) {
           if (ni->sta) {
             lv_label_set_text(sc_status, "no computer found");
             lv_label_set_text(sc_empty,
-                              "open AgentDeck on the PC\nsame WiFi · then Scan again");
+                              "open Deck on the PC\nsame WiFi · then Scan again");
           } else {
             lv_label_set_text(sc_status, "not on wifi yet");
             lv_label_set_text(sc_empty, "tap WiFi setup below");

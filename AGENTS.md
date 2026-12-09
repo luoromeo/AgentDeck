@@ -5,9 +5,11 @@
 
 ## 这是什么
 
-一块 480×480 的桌面小屏（ESP32-C6/S3 + LVGL 8.4），显示电脑上三个 AI agent
-（Cursor / WorkBuddy / DeepSeek Harness）在干什么、额度还剩多少，外加 A 股行情和喝水提醒。
-电脑端是 Python 桌面应用（tkinter 窗口 + HTTP 桥接，端口 `8788`）。
+产品对外名 **Deck**（仓库仍叫 AgentDeck）。一块 480×480 的桌面小屏
+（ESP32-C6/S3 + LVGL 8.4），显示电脑上三个 AI agent（Cursor / WorkBuddy /
+DeepSeek Harness）在干什么、额度还剩多少，外加 A 股行情和喝水提醒。
+电脑端是 Python 桌面应用（tkinter 窗口 + HTTP 桥接，端口 `8788`；打包产物
+`bridge\dist\Deck\Deck.exe`）。配置目录仍是 `%APPDATA%\AgentDeck\`。
 
 ## 语言与风格
 

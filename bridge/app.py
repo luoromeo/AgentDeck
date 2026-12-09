@@ -19,7 +19,7 @@ AgentDeck 桌面应用
 
 用法：
     python app.py                # 开发
-    AgentDeck.exe              # 打包后
+    Deck.exe                   # 打包后
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ import water
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-APP_NAME = "AgentDeck"
+APP_NAME = "Deck"  # 对外产品名；仓库/APPDATA 目录仍叫 AgentDeck
 
 
 def _asset_path(*parts: str) -> Path:
@@ -106,7 +106,7 @@ def set_app_user_model_id() -> None:
         return
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            "AgentDeck.Desktop")
+            "Deck.Desktop")
     except Exception:
         pass
 
@@ -247,7 +247,7 @@ if _user32 is not None:
 
 
 def _close_stray_vs_windows() -> None:
-    """清掉残留 Edge --app（标题正好 AgentDeck；主窗带端口号不误伤）。"""
+    """清掉残留 Edge --app（标题正好 Deck；主窗带端口号不误伤）。"""
     if _user32 is None:
         return
     victims: list[int] = []
@@ -255,7 +255,7 @@ def _close_stray_vs_windows() -> None:
     def _enum(hwnd, _lparam):
         title = ctypes.create_unicode_buffer(256)
         _user32.GetWindowTextW(hwnd, title, 256)
-        if (title.value or "") == "AgentDeck":
+        if (title.value or "") in ("Deck", "AgentDeck"):  # 旧预览标题兼容清理
             victims.append(int(hwnd))
         return True
 
@@ -270,7 +270,7 @@ def _close_stray_vs_windows() -> None:
 
 
 def _find_toplevel_hwnd(pid: int, timeout_s: float = 10.0,
-                        prefer_title: str = "AgentDeck") -> Optional[int]:
+                        prefer_title: str = "Deck") -> Optional[int]:
     if _user32 is None or pid <= 0:
         return None
     deadline = time.time() + timeout_s
@@ -1600,7 +1600,7 @@ def claim_single_instance() -> bool:
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.CreateMutexW.restype = ctypes.c_void_p
         k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
-        _MUTEX = k.CreateMutexW(None, 0, "Global\\AgentDeck.App")
+        _MUTEX = k.CreateMutexW(None, 0, "Global\\Deck.App")
         if ctypes.get_last_error() == 183:        # ERROR_ALREADY_EXISTS
             _bring_existing_window()
             return False

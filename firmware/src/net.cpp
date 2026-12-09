@@ -299,7 +299,7 @@ static void ap_on() {
   WiFi.mode(WIFI_AP_STA);
   uint8_t mac[6];
   WiFi.macAddress(mac);
-  snprintf(info.ap_ssid, sizeof(info.ap_ssid), "AgentDeck-%02X%02X", mac[4], mac[5]);
+  snprintf(info.ap_ssid, sizeof(info.ap_ssid), "Deck-%02X%02X", mac[4], mac[5]);
   WiFi.softAP(info.ap_ssid, "buddy1234");
   info.ap = true;
   g_ap_at = millis();
@@ -408,7 +408,7 @@ void net_wifi_early() {
 // ---------------------------------------------------------------------------
 static void h_hello() {
   String b = "{";
-  b += "\"name\":\"AgentDeck-";
+  b += "\"name\":\"Deck-";
   b += g_devid;
   b += "\"";
   b += ",\"fw\":\"" BUDDY_FW_VERSION "\"";
@@ -828,7 +828,7 @@ static void pair_run() {
   String url = String("http://") + h.ip + ":" + h.port + "/pair/claim";
   String body = String("{\"code\":\"") + g_pair_code +
                 "\",\"device\":{\"id\":\"" + g_devid +
-                "\",\"name\":\"AgentDeck-" + g_devid +
+                "\",\"name\":\"Deck-" + g_devid +
                 "\",\"port\":80,\"fw\":\"" BUDDY_FW_VERSION "\"}}";
 
   Serial.printf("[pair] claim -> %s (sta %s) heap=%u largest=%u\n",

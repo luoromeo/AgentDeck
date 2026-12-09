@@ -885,7 +885,7 @@ def _err(handler, status: int, code: str, msg: str) -> None:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "AgentDeck/1.1"
+    server_version = "Deck/1.1"
 
     def log_message(self, fmt, *args):
         pass
@@ -1334,7 +1334,7 @@ def main() -> int:
     srv.daemon_threads = True
 
     print()
-    print("  AgentDeck Bridge  ·  multi-session")
+    print("  Deck Bridge  ·  multi-session")
     lan = pairhost.lan_ip()
     print(f"  虚拟屏幕  http://127.0.0.1:{ARGS.http_port}/")
     print(f"  局域网    http://{lan}:{ARGS.http_port}/   （设备走这个）")

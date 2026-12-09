@@ -1,4 +1,6 @@
-# AgentDeck
+# Deck
+
+> 仓库仍叫 [AgentDeck](https://github.com/luoromeo/AgentDeck)；产品对外名称是 **Deck**。
 
 一块 2.16" 桌面小屏，把电脑上三个 AI（Cursor / WorkBuddy / DeepSeek Harness）
 在干什么、额度还剩多少摊在桌角，顺带 A 股行情和喝水提醒。
@@ -32,11 +34,12 @@
 
 | 文件 | 用途 |
 |---|---|
-| `AgentDeck-*-windows-x64.zip` | 电脑端（整包解压） |
-| `AgentDeck-*-firmware-amoled216-c6.bin` | 丝印 **C6** 的板 |
-| `AgentDeck-*-firmware-amoled216s3.bin` | 丝印 **S3** 的板（双麦款） |
+| `*-windows-x64.zip` | 电脑端（整包解压后运行 **`Deck.exe`**） |
+| `*-firmware-amoled216-c6.bin` | 丝印 **C6** 的板 |
+| `*-firmware-amoled216s3.bin` | 丝印 **S3** 的板（双麦款） |
 
-两块板长得像，固件**不可互换**——先看丝印再下 bin。
+两块板长得像，固件**不可互换**——先看丝印再下 bin。  
+（`v0.3.1` 的 zip 里若仍是旧名 `AgentDeck.exe`，用下一版 Release；从源码 `bridge\pack.cmd` 打出来已是 `Deck.exe`。）
 
 ### 2. 首次 USB 刷固件
 
@@ -56,7 +59,7 @@ python -m esptool --chip esp32c6 -p COM7 write_flash 0x10000 .\AgentDeck-0.3.1-f
 
 ### 3. 跑电脑端
 
-解压 zip，**整个文件夹一起留着**，双击 `AgentDeck.exe`（不要只拷单个 exe）。
+解压 zip，**整个文件夹一起留着**，双击 `Deck.exe`（不要只拷单个 exe）。
 
 第一次 Windows 会问防火墙——**勾「专用网络」并允许**。否则设备 UDP 发现
 （`8790`）找不到这台电脑，配对会失败。
@@ -84,7 +87,7 @@ python -m esptool --chip esp32c6 -p COM7 write_flash 0x10000 .\AgentDeck-0.3.1-f
 | **自选** | 搜代码或名称添加；上移 / 下移 = 屏上股票列表顺序；删除 |
 | **页面** | 喝水提醒间隔；勾选功能页、调序、设 **首页**；SETTINGS 钉尾不可关 |
 
-关窗口会藏到托盘（右键可退出）。配置在 `%APPDATA%\AgentDeck\`（`pages.json`、自选等）。
+关窗口会藏到托盘（右键可退出）。配置仍在 `%APPDATA%\AgentDeck\`（目录名未改，避免丢配对）。
 
 ### 屏幕
 
@@ -129,12 +132,10 @@ python -m esptool --chip esp32c6 -p COM7 write_flash 0x10000 .\AgentDeck-0.3.1-f
 
 ## 从源码开发
 
-日常改 UI / 桥接时：
-
 ```powershell
 python -m pip install -r bridge\requirements.txt
 python bridge\app.py              # 开发跑窗口 + 桥接
-bridge\pack.cmd                   # 打 dist\AgentDeck\AgentDeck.exe
+bridge\pack.cmd                   # 打 dist\Deck\Deck.exe
 firmware\build.cmd                # 编 C6；加 -e amoled216s3 编 S3
 firmware\flash.cmd COM7           # 烧录；S3 板第二参数加 s3
 ```

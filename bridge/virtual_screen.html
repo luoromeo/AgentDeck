@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>AgentDeck</title>
+<title>Deck</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -113,7 +113,7 @@
 
   <div class="side">
     <header>
-      <h1><span class="dot" id="dot"></span>AgentDeck</h1>
+      <h1><span class="dot" id="dot"></span>Deck</h1>
       <div class="nav">
         <button class="on" data-tab="screen">Screen</button>
         <button data-tab="pair">Devices</button>
@@ -440,7 +440,7 @@ function drawScan() {
     txt('scanning the local network…', 17, 70, 9, 'rgba(255,255,255,.45)');
   } else if (!ui.hosts.length) {
     txt(ui.sta ? 'no computer found' : 'not on wifi yet', 17, 70, 9, 'rgba(255,255,255,.45)');
-    txt(ui.sta ? 'open AgentDeck on the PC' : 'tap WiFi setup below', 120, 120, 9, 'rgba(255,255,255,.4)', 'center');
+    txt(ui.sta ? 'open Deck on the PC' : 'tap WiFi setup below', 120, 120, 9, 'rgba(255,255,255,.4)', 'center');
     if (ui.sta) txt('same WiFi · then Scan again', 120, 136, 8, 'rgba(255,255,255,.32)', 'center');
   } else {
     txt(ui.hosts.length + ' computer' + (ui.hosts.length > 1 ? 's' : '') + ' found - tap one',
@@ -1021,7 +1021,7 @@ function drawSettings() {
   stxt('tap to install', 422, 260, 22, '#F5F5F5', 'right');
 
   g.fillStyle = '#0E0E0E'; rrect(42, 298, 396, 168, 16); g.fill();
-  stxt('AgentDeck', 64, 332, 26, '#F5F5F5');
+  stxt('Deck', 64, 332, 26, '#F5F5F5');
   stxt('firmware 0.3.1', 64, 372, 22, '#F5F5F5');
   stxt('ESP32-C6 / AMOLED 2.16 / 480x480', 64, 412, 22, '#F5F5F5');
   stxt('bridge :8788   device :80', 64, 452, 22, '#F5F5F5');
@@ -1136,7 +1136,7 @@ function drawClock() {
   const WD = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
   const MO = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
-  stxt('AgentDeck', QX, 42, 20, '#F5F5F5', 'left', 600);
+  stxt('Deck', QX, 42, 20, '#F5F5F5', 'left', 600);
 
   g.strokeStyle = hexA('#F59E0B', .6); g.lineWidth = 1;
   rrect(QR - 66 + .5, 25.5, 65, 21, 10.5); g.stroke();
