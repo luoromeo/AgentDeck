@@ -1138,10 +1138,10 @@ static lv_obj_t *build_water(lv_obj_t *parent) {
 // 页 · STOCKS（原番茄钟列）
 // ---------------------------------------------------------------------------
 // 行情只画不拉：电脑推 st.sk。指数条固定在顶，自选可滚——列表长时别把指数顶走。
-// 字号偏大、行偏高：一臂距离扫一眼，别把半屏留给空白。
-#define SK_IX_H     100
-#define SK_ROW_H    60
-#define SK_LIST_Y   108
+// 左右布局：价大、涨跌跟在同一行右侧（字号小一档），别上下叠。
+#define SK_IX_H     82
+#define SK_ROW_H    56
+#define SK_LIST_Y   90
 #define SK_LIST_H   (430 - SK_LIST_Y)   // 底到 dots 上方
 #define SK_UP       0xEF4444
 #define SK_DN       0x22C55E
@@ -1225,7 +1225,7 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
   lv_obj_t *p = mk_page(parent);
   mk_head(p, UI_V_STOCKS);
 
-  // 指数：左右两列固定不滚；价用 30 号数字体，涨跌跟在价下面，一臂也能看清
+  // 指数：左上证 / 右深成；每列名一行，价+涨跌同一行（价大、% 小、跟在价后）
   const int col_w = HEAD_W / 2;
   for (int i = 0; i < 2; i++) {
     int x = HEAD_X + i * col_w;
@@ -1233,12 +1233,14 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     lv_obj_set_width(sk_ix_name[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_name[i], LV_LABEL_LONG_DOT);
 
-    sk_ix_price[i] = mk_label(p, &lv_font_montserrat_30, C_TEXT, "-", x, CONTENT_Y + 26);
-    lv_obj_set_width(sk_ix_price[i], col_w - 8);
+    // 价占左段，% 贴右——同基线，不是上下叠
+    sk_ix_price[i] = mk_label(p, &lv_font_montserrat_30, C_TEXT, "-", x, CONTENT_Y + 28);
+    lv_obj_set_width(sk_ix_price[i], col_w - 100);
     lv_label_set_long_mode(sk_ix_price[i], LV_LABEL_LONG_CLIP);
 
-    sk_ix_pct[i] = mk_label(p, font_mix_18(), C_DIM, "—", x, CONTENT_Y + 64);
-    lv_obj_set_width(sk_ix_pct[i], col_w - 8);
+    sk_ix_pct[i] = mk_label(p, font_mix_16(), C_DIM, "-", x + col_w - 96, CONTENT_Y + 42);
+    lv_obj_set_width(sk_ix_pct[i], 92);
+    lv_obj_set_style_text_align(sk_ix_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
   }
 
   sk_stale_lb = mk_label(p, font_mix_14(), C_ACC, "延时", HEAD_R - 52, CONTENT_Y);
@@ -1275,20 +1277,20 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     lv_obj_set_style_pad_all(sk_row[i], 0, 0);
     lv_obj_clear_flag(sk_row[i], LV_OBJ_FLAG_SCROLLABLE);
 
-    // 左：名+码两行；右：价在上、涨跌在下——行高 60 刚好塞满，不再中间悬空
+    // 左名/码，右价+% 同一行（价 20、% 16），和指数条同一套左右规矩
     sk_r_name[i] = mk_label(sk_row[i], font_mix_18(), C_TEXT, "", 0, 6);
-    lv_obj_set_width(sk_r_name[i], 180);
+    lv_obj_set_width(sk_r_name[i], 168);
     lv_label_set_long_mode(sk_r_name[i], LV_LABEL_LONG_DOT);
 
-    sk_r_code[i] = mk_label(sk_row[i], font_mix_14(), C_MUTED, "", 0, 34);
-    lv_obj_set_width(sk_r_code[i], 180);
+    sk_r_code[i] = mk_label(sk_row[i], font_mix_14(), C_MUTED, "", 0, 32);
+    lv_obj_set_width(sk_r_code[i], 168);
 
-    sk_r_price[i] = mk_label(sk_row[i], &lv_font_montserrat_20, C_TEXT, "", 190, 6);
-    lv_obj_set_width(sk_r_price[i], HEAD_W - 190);
+    sk_r_price[i] = mk_label(sk_row[i], &lv_font_montserrat_20, C_TEXT, "", 172, 14);
+    lv_obj_set_width(sk_r_price[i], 120);
     lv_obj_set_style_text_align(sk_r_price[i], LV_TEXT_ALIGN_RIGHT, 0);
 
-    sk_r_pct[i] = mk_label(sk_row[i], font_mix_18(), C_DIM, "", 190, 32);
-    lv_obj_set_width(sk_r_pct[i], HEAD_W - 190);
+    sk_r_pct[i] = mk_label(sk_row[i], font_mix_16(), C_DIM, "", 300, 16);
+    lv_obj_set_width(sk_r_pct[i], HEAD_W - 300);
     lv_obj_set_style_text_align(sk_r_pct[i], LV_TEXT_ALIGN_RIGHT, 0);
 
     show(sk_row[i], false);
