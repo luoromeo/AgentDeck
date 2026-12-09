@@ -670,8 +670,11 @@ function drawStocks() {
     const x = QX + i * colW;
     stxt(r.n || r.c || '—', x, 30, 16, '#6B7280');
     const col = skPctCol(r.pct);
-    stxt(skFmtPrice(r.p), x, 68, 30, col, 'left', 600);
-    stxt(skFmtPct(r.pct), x + colW - 8, 72, 16, col, 'right');
+    const price = skFmtPrice(r.p);
+    stxt(price, x, 68, 30, col, 'left', 600);
+    // % 贴价后：量一下价宽再画（对齐固件 lv_txt_get_size）
+    font(30, 600);
+    stxt(skFmtPct(r.pct), x + g.measureText(price).width + 10, 72, 16, col, 'left');
   }
   if (sk.stale) stxt('延时', QR - 8, 30, 14, '#F59E0B', 'right');
   g.fillStyle = 'rgba(255,255,255,.06)';
