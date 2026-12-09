@@ -323,46 +323,22 @@ class AgentDeckApp:
         self.dev_body = tk.Frame(devcard, bg=CARD)
         self.dev_body.pack(fill="x", padx=p(20), pady=p(10))
 
-        # ---- 自选股：写 bridge /stocks → %APPDATA%\AgentDeck\stocks.json
-        # 顶部指数固定；输入按代码/名称搜本地池（对齐 dsh-stock-watch），点选添加。
+        # ---- 自选股入口：主窗只留摘要，编辑/搜索/排序放独立窗口（太挤）
+        self._stock_win = None
         self._stock_search_after = None
         self._stock_hits: list[dict[str, str]] = []
+        self._stock_watch: list[str] = []
         tk.Label(wrap, text="STOCKS", bg=BG, fg=DIM, font=(F_UI, 9)).pack(
             anchor="w", pady=(p(12), p(4)))
         scard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         scard.pack(fill="x")
-        self.lb_stock_ix = tk.Label(
-            scard, text="顶部指数（固定）上证 · 深成",
-            bg=CARD, fg=MUTED, font=(F_UI, 10), anchor="w")
-        self.lb_stock_ix.pack(fill="x", padx=p(20), pady=(p(10), p(2)))
-        tk.Label(scard, text="自选", bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w").pack(
-            fill="x", padx=p(20), pady=(p(4), p(2)))
-        self.stock_list = tk.Listbox(
-            scard, height=3, bg=CARD2, fg=TEXT, selectbackground=BLUE,
-            selectforeground="#ffffff", highlightthickness=0, relief="flat",
-            font=(mono, 11), activestyle="none")
-        self.stock_list.pack(fill="x", padx=p(20), pady=(0, p(6)))
         srow = tk.Frame(scard, bg=CARD)
-        srow.pack(fill="x", padx=p(20), pady=(0, p(4)))
-        self.ent_stock = tk.Entry(
-            srow, bg=CARD2, fg=TEXT, insertbackground=TEXT,
-            relief="flat", font=(mono, 11), width=18)
-        self.ent_stock.pack(side="left", ipady=p(4), padx=(0, p(8)), fill="x", expand=True)
-        self.ent_stock.bind("<KeyRelease>", self._on_stock_query)
-        self.ent_stock.bind("<Return>", lambda e: self.do_stock_add())
-        self._button(srow, "添加", self.do_stock_add).pack(side="left")
-        self._button(srow, "删除", self.do_stock_remove).pack(side="left", padx=(p(8), 0))
-        self.stock_hits = tk.Listbox(
-            scard, height=4, bg=CARD2, fg=TEXT, selectbackground=BLUE,
-            selectforeground="#ffffff", highlightthickness=0, relief="flat",
-            font=(mono, 10), activestyle="none")
-        self.stock_hits.pack(fill="x", padx=p(20), pady=(0, p(4)))
-        self.stock_hits.bind("<Double-Button-1>", lambda e: self.do_stock_add_hit())
-        self.stock_hits.bind("<Return>", lambda e: self.do_stock_add_hit())
-        self.lb_stock_msg = tk.Label(
-            scard, text="输入代码或名称搜索，双击候选添加",
-            bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w")
-        self.lb_stock_msg.pack(fill="x", padx=p(20), pady=(0, p(8)))
+        srow.pack(fill="x", padx=p(20), pady=p(12))
+        self.lb_stock_summary = tk.Label(
+            srow, text="自选 0 只 · 顶部指数固定",
+            bg=CARD, fg=TEXT, font=(F_UI, 11), anchor="w")
+        self.lb_stock_summary.pack(side="left", fill="x", expand=True)
+        self._button(srow, "管理自选股", self.open_stocks_window, primary=True).pack(side="right")
 
         # ---- 按钮
         brow = tk.Frame(wrap, bg=BG)
@@ -370,6 +346,7 @@ class AgentDeckApp:
         self._button(brow, "在浏览器打开", self.do_open_browser, primary=True).pack(side="left")
         self._button(brow, "独立窗口打开", self.do_open_window).pack(side="left", padx=p(10))
         self._button(brow, "换配对码", self.do_rotate).pack(side="left")
+        self._button(brow, "管理自选股", self.open_stocks_window).pack(side="left", padx=p(10))
 
         # ---- 底部
         self.lb_foot = tk.Label(wrap, text="", bg=BG, fg=DIM, font=(F_UI, 9), anchor="w")
@@ -390,9 +367,115 @@ class AgentDeckApp:
         b.bind("<Leave>", lambda e: b.config(bg=bg))
         return b
 
-    # ------------------------------------------------------------------ 股票
+    # ------------------------------------------------------------------ 股票（独立窗口）
+    def open_stocks_window(self) -> None:
+        tk = self.tk
+        p = self.px
+        mono = self.mono
+        if self._stock_win is not None:
+            try:
+                if self._stock_win.winfo_exists():
+                    self._stock_win.deiconify()
+                    self._stock_win.lift()
+                    self._stock_win.focus_force()
+                    self._refresh_stock_window()
+                    return
+            except Exception:
+                self._stock_win = None
+
+        win = self._stock_win = tk.Toplevel(self.root)
+        win.title(f"{APP_NAME} · 自选股")
+        win.configure(bg=BG)
+        win.geometry(f"{self.px(720)}x{self.px(640)}")
+        win.minsize(self.px(560), self.px(480))
+        win.transient(self.root)
+        win.protocol("WM_DELETE_WINDOW", self._close_stocks_window)
+
+        wrap = tk.Frame(win, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=p(20), pady=p(16))
+
+        self.lb_stock_ix = tk.Label(
+            wrap, text="顶部指数（固定）上证 · 深成",
+            bg=BG, fg=MUTED, font=(F_UI, 10), anchor="w")
+        self.lb_stock_ix.pack(fill="x", pady=(0, p(8)))
+
+        # 左：自选列表 + 排序；右：搜索候选
+        body = tk.Frame(wrap, bg=BG)
+        body.pack(fill="both", expand=True)
+
+        left = tk.Frame(body, bg=BG)
+        left.pack(side="left", fill="both", expand=True)
+        tk.Label(left, text="自选（屏上顺序）", bg=BG, fg=DIM, font=(F_UI, 9),
+                 anchor="w").pack(fill="x")
+        list_row = tk.Frame(left, bg=BG)
+        list_row.pack(fill="both", expand=True, pady=(p(4), 0))
+        self.stock_list = tk.Listbox(
+            list_row, bg=CARD2, fg=TEXT, selectbackground=BLUE,
+            selectforeground="#ffffff", highlightthickness=0, relief="flat",
+            font=(mono, 12), activestyle="none", exportselection=False)
+        self.stock_list.pack(side="left", fill="both", expand=True)
+        sb = tk.Scrollbar(list_row, command=self.stock_list.yview)
+        sb.pack(side="left", fill="y")
+        self.stock_list.config(yscrollcommand=sb.set)
+
+        sort_col = tk.Frame(list_row, bg=BG)
+        sort_col.pack(side="left", fill="y", padx=(p(8), 0))
+        self._button(sort_col, "上移", self.do_stock_move_up).pack(fill="x", pady=(0, p(6)))
+        self._button(sort_col, "下移", self.do_stock_move_down).pack(fill="x", pady=(0, p(6)))
+        self._button(sort_col, "删除", self.do_stock_remove).pack(fill="x")
+
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="left", fill="both", expand=True, padx=(p(16), 0))
+        tk.Label(right, text="搜索添加", bg=BG, fg=DIM, font=(F_UI, 9),
+                 anchor="w").pack(fill="x")
+        srow = tk.Frame(right, bg=BG)
+        srow.pack(fill="x", pady=(p(4), p(6)))
+        self.ent_stock = tk.Entry(
+            srow, bg=CARD2, fg=TEXT, insertbackground=TEXT,
+            relief="flat", font=(mono, 12))
+        self.ent_stock.pack(side="left", ipady=p(6), fill="x", expand=True, padx=(0, p(8)))
+        self.ent_stock.bind("<KeyRelease>", self._on_stock_query)
+        self.ent_stock.bind("<Return>", lambda e: self.do_stock_add())
+        self._button(srow, "添加", self.do_stock_add, primary=True).pack(side="left")
+
+        self.stock_hits = tk.Listbox(
+            right, bg=CARD2, fg=TEXT, selectbackground=BLUE,
+            selectforeground="#ffffff", highlightthickness=0, relief="flat",
+            font=(mono, 11), activestyle="none", exportselection=False)
+        self.stock_hits.pack(fill="both", expand=True)
+        self.stock_hits.bind("<Double-Button-1>", lambda e: self.do_stock_add_hit())
+        self.stock_hits.bind("<Return>", lambda e: self.do_stock_add_hit())
+
+        self.lb_stock_msg = tk.Label(
+            wrap, text="输入代码或名称搜索；上移/下移改屏上顺序",
+            bg=BG, fg=DIM, font=(F_UI, 9), anchor="w")
+        self.lb_stock_msg.pack(fill="x", pady=(p(10), 0))
+
+        self._refresh_stock_window()
+        try:
+            self.ent_stock.focus_set()
+        except Exception:
+            pass
+
+    def _close_stocks_window(self) -> None:
+        win = self._stock_win
+        self._stock_win = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _stock_win_alive(self) -> bool:
+        try:
+            return self._stock_win is not None and bool(self._stock_win.winfo_exists())
+        except Exception:
+            return False
+
     def _on_stock_query(self, _event=None) -> None:
         # 200ms 防抖：跟 dsh-stock-watch 一样，打字过程中别每键打一次盘
+        if not self._stock_win_alive():
+            return
         if self._stock_search_after is not None:
             try:
                 self.root.after_cancel(self._stock_search_after)
@@ -402,6 +485,8 @@ class AgentDeckApp:
 
     def _run_stock_search(self) -> None:
         self._stock_search_after = None
+        if not self._stock_win_alive():
+            return
         q = (self.ent_stock.get() or "").strip()
         self.stock_hits.delete(0, "end")
         self._stock_hits = []
@@ -426,15 +511,18 @@ class AgentDeckApp:
                 text=f"{len(self._stock_hits)} 条候选，双击添加", fg=DIM)
 
     def do_stock_add_hit(self) -> None:
+        if not self._stock_win_alive():
+            return
         sel = self.stock_hits.curselection()
         if not sel or sel[0] >= len(self._stock_hits):
             self.lb_stock_msg.config(text="先在候选里选一条", fg=AMBER)
             return
-        code = self._stock_hits[sel[0]]["code"]
-        self._stock_add_code(code)
+        self._stock_add_code(self._stock_hits[sel[0]]["code"])
 
     def do_stock_add(self) -> None:
-        # 有选中候选优先点选；否则按输入框当代码加（仍支持手填 6 位）
+        if not self._stock_win_alive():
+            self.open_stocks_window()
+            return
         sel = self.stock_hits.curselection()
         if sel and sel[0] < len(self._stock_hits):
             self.do_stock_add_hit()
@@ -443,7 +531,6 @@ class AgentDeckApp:
         if not code:
             self.lb_stock_msg.config(text="输入代码或名称搜索，或选中候选添加", fg=AMBER)
             return
-        # 输入的是名称而非代码时，自动取第一条命中
         if not re.fullmatch(r"(?i)(sh|sz)?\d{6}", code) and self._stock_hits:
             self._stock_add_code(self._stock_hits[0]["code"])
             return
@@ -453,59 +540,135 @@ class AgentDeckApp:
         res = http_post("/stocks", {"add": code}, timeout=12.0)
         if not res or not res.get("ok"):
             msg = (res or {}).get("msg") if isinstance(res, dict) else None
-            self.lb_stock_msg.config(text=msg or "添加失败（桥接未响应？）", fg=RED)
+            if self._stock_win_alive():
+                self.lb_stock_msg.config(text=msg or "添加失败（桥接未响应？）", fg=RED)
             return
         cfg = res.get("config") or {}
+        quote = res.get("quote") if isinstance(res, dict) else None
         try:
             shown = stock_quotes.validate_code(code)
         except Exception:
             shown = code
-        self.ent_stock.delete(0, "end")
-        self.stock_hits.delete(0, "end")
-        self._stock_hits = []
-        self.lb_stock_msg.config(text=f"已添加 {shown}", fg=GREEN)
-        self._render_stocks(cfg)
+        if self._stock_win_alive():
+            self.ent_stock.delete(0, "end")
+            self.stock_hits.delete(0, "end")
+            self._stock_hits = []
+            self.lb_stock_msg.config(text=f"已添加 {shown}", fg=GREEN)
+        self._render_stocks(cfg, quote)
 
     def do_stock_remove(self) -> None:
+        if not self._stock_win_alive():
+            return
         sel = self.stock_list.curselection()
         if not sel:
             self.lb_stock_msg.config(text="先选中一行再删", fg=AMBER)
             return
-        code = self.stock_list.get(sel[0]).split()[0]
+        idx = sel[0]
+        if idx >= len(self._stock_watch):
+            return
+        code = self._stock_watch[idx]
         res = http_post("/stocks", {"remove": code}, timeout=12.0)
         if not res or not res.get("ok"):
             msg = (res or {}).get("msg") if isinstance(res, dict) else None
             self.lb_stock_msg.config(text=msg or "删除失败", fg=RED)
             return
         self.lb_stock_msg.config(text=f"已删除 {code}", fg=GREEN)
-        self._render_stocks(res.get("config") or {})
+        self._render_stocks(res.get("config") or {}, res.get("quote"))
 
-    def _render_stocks(self, cfg: dict[str, Any]) -> None:
-        watch = cfg.get("watch") or []
+    def do_stock_move_up(self) -> None:
+        self._stock_move(-1)
+
+    def do_stock_move_down(self) -> None:
+        self._stock_move(1)
+
+    def _stock_move(self, delta: int) -> None:
+        # 顺序就是屏上滚动顺序；整表回写 watch，避免只改本地不落盘
+        if not self._stock_win_alive():
+            return
+        sel = self.stock_list.curselection()
+        if not sel:
+            self.lb_stock_msg.config(text="先选中要调序的一行", fg=AMBER)
+            return
+        i = sel[0]
+        j = i + delta
+        if j < 0 or j >= len(self._stock_watch):
+            return
+        watch = list(self._stock_watch)
+        watch[i], watch[j] = watch[j], watch[i]
+        res = http_post("/stocks", {"watch": watch}, timeout=12.0)
+        if not res or not res.get("ok"):
+            msg = (res or {}).get("msg") if isinstance(res, dict) else None
+            self.lb_stock_msg.config(text=msg or "排序保存失败", fg=RED)
+            return
+        self._render_stocks(res.get("config") or {}, res.get("quote"))
+        try:
+            self.stock_list.selection_clear(0, "end")
+            self.stock_list.selection_set(j)
+            self.stock_list.see(j)
+        except Exception:
+            pass
+        self.lb_stock_msg.config(text="顺序已更新", fg=GREEN)
+
+    def _stock_line(self, code: str, quote_w: Optional[list] = None) -> str:
+        name = ""
+        price = ""
+        pct = ""
+        if quote_w:
+            for r in quote_w:
+                if isinstance(r, dict) and r.get("c") == code:
+                    name = r.get("n") or ""
+                    p = r.get("p")
+                    pc = r.get("pct")
+                    if isinstance(p, (int, float)):
+                        price = f"{p:.2f}"
+                    if isinstance(pc, (int, float)):
+                        pct = f"{pc:+.2f}%"
+                    break
+        if not name:
+            try:
+                for h in stock_quotes.search_stocks(code[-6:], limit=5):
+                    if h.get("code") == code:
+                        name = h.get("name") or ""
+                        break
+            except Exception:
+                pass
+        # 定宽：代码名 | 价 | 涨跌，扫一眼能对上屏
+        left = f"{code}  {name}".ljust(22)
+        return f"{left}  {price:>8}  {pct:>8}".rstrip()
+
+    def _refresh_stock_window(self) -> None:
+        res = http_json("/stocks", timeout=2.0) or {}
+        cfg = res.get("config") if isinstance(res.get("config"), dict) else {}
+        self._render_stocks(cfg, res.get("quote"))
+
+    def _render_stocks(self, cfg: dict[str, Any],
+                       quote: Optional[dict[str, Any]] = None) -> None:
+        watch = list(cfg.get("watch") or [])
         ix = cfg.get("indices") or ["sh000001", "sz399001"]
-        # 指数只读；真正可改的是下面 listbox
+        self._stock_watch = watch
+        n = len(watch)
+        summary = f"自选 {n} 只"
+        if n:
+            summary += " · " + "、".join(watch[:3])
+            if n > 3:
+                summary += "…"
+        summary += " · 顶部指数固定"
+        try:
+            self.lb_stock_summary.config(text=summary)
+        except Exception:
+            pass
+
+        if not self._stock_win_alive():
+            return
         if len(ix) >= 2:
             label = f"顶部指数（固定）上证 {ix[0]} · 深成 {ix[1]}"
         else:
             label = "顶部指数（固定）—"
         self.lb_stock_ix.config(text=label)
-        # 自选展示「代码 名称」，方便对照屏幕
-        names = {}
-        for c in watch:
-            names[c] = c
-        try:
-            for c in watch:
-                hits = stock_quotes.search_stocks(c[-6:], limit=5)
-                for h in hits:
-                    if h.get("code") == c:
-                        names[c] = f"{c}  {h.get('name') or ''}".rstrip()
-                        break
-        except Exception:
-            pass
-        lines = [names.get(c, c) for c in watch]
-        cur = list(self.stock_list.get(0, "end"))
-        if cur == lines:
-            return
+        qw = []
+        if isinstance(quote, dict):
+            qw = quote.get("w") or []
+        lines = [self._stock_line(c, qw) for c in watch]
         self.stock_list.delete(0, "end")
         for line in lines:
             self.stock_list.insert("end", line)
@@ -653,7 +816,7 @@ class AgentDeckApp:
 
         stocks = http_json("/stocks")
         if stocks and isinstance(stocks.get("config"), dict):
-            self._render_stocks(stocks["config"])
+            self._render_stocks(stocks["config"], stocks.get("quote"))
 
     def _render_devices(self, devs: list[dict[str, Any]]) -> None:
         tk = self.tk
