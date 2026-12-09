@@ -648,10 +648,9 @@ function skPctCol(pct) {
   return '#9CA3AF';
 }
 function skFmtPrice(p) {
+  // 跟固件一样：一律两位小数（指数 3628.50 不能抹成 3629）
   if (p == null || Number.isNaN(p)) return '—';
-  if (p >= 1000) return p.toFixed(0);
-  if (p >= 100) return p.toFixed(1);
-  return p.toFixed(2);
+  return Number(p).toFixed(2);
 }
 function skFmtPct(pct) {
   if (pct == null || Number.isNaN(pct)) return '—';

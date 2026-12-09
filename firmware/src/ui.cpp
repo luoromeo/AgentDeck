@@ -1162,10 +1162,9 @@ static uint32_t sk_pct_col(float pct) {
 
 static void sk_fmt_price(char *b, size_t n, float p) {
   // 缺数用 ASCII "-"：价走 Montserrat，没有汉字/破折号字形
+  // A 股指数/股价惯例两位小数；以前 >=1000 用 %.0f 把 3628.50 抹成 3629
   if (isnan(p)) { snprintf(b, n, "-"); return; }
-  if (p >= 1000.0f) snprintf(b, n, "%.0f", (double)p);
-  else if (p >= 100.0f) snprintf(b, n, "%.1f", (double)p);
-  else snprintf(b, n, "%.2f", (double)p);
+  snprintf(b, n, "%.2f", (double)p);
 }
 
 static void sk_fmt_pct(char *b, size_t n, float pct) {
