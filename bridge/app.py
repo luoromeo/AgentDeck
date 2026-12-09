@@ -33,10 +33,13 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any, Optional
+
+import stock_quotes
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -96,12 +99,18 @@ def http_json(path: str, timeout: float = 1.2) -> Optional[dict]:
 
 
 def http_post(path: str, payload: Optional[dict] = None, timeout: float = 1.5) -> Optional[dict]:
+    # 400 也要读 body：自选加失败时 bridge 用 msg 说明原因，吞掉就只剩「桥接未响应」
     try:
         data = json.dumps(payload or {}).encode()
         req = urllib.request.Request(BASE + path, data=data,
                                      headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return None
     except Exception:
         return None
 
@@ -313,14 +322,17 @@ class AgentDeckApp:
         self.dev_body.pack(fill="x", padx=p(20), pady=p(10))
 
         # ---- 自选股：写 bridge /stocks → %APPDATA%\AgentDeck\stocks.json
+        # 顶部两行指数固定；listbox 才是自选。别把指数行画得像可删项。
         tk.Label(wrap, text="STOCKS", bg=BG, fg=DIM, font=(F_UI, 9)).pack(
             anchor="w", pady=(p(12), p(4)))
         scard = tk.Frame(wrap, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         scard.pack(fill="x")
         self.lb_stock_ix = tk.Label(
-            scard, text="上证 sh000001 · 深成 sz399001",
+            scard, text="顶部指数（固定）上证 · 深成",
             bg=CARD, fg=MUTED, font=(F_UI, 10), anchor="w")
-        self.lb_stock_ix.pack(fill="x", padx=p(20), pady=(p(10), p(4)))
+        self.lb_stock_ix.pack(fill="x", padx=p(20), pady=(p(10), p(2)))
+        tk.Label(scard, text="自选", bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w").pack(
+            fill="x", padx=p(20), pady=(p(4), p(2)))
         self.stock_list = tk.Listbox(
             scard, height=3, bg=CARD2, fg=TEXT, selectbackground=BLUE,
             selectforeground="#ffffff", highlightthickness=0, relief="flat",
@@ -332,10 +344,11 @@ class AgentDeckApp:
             srow, bg=CARD2, fg=TEXT, insertbackground=TEXT,
             relief="flat", font=(mono, 11), width=14)
         self.ent_stock.pack(side="left", ipady=p(4), padx=(0, p(8)))
-        self.ent_stock.insert(0, "sh600519")
         self._button(srow, "添加", self.do_stock_add).pack(side="left")
         self._button(srow, "删除", self.do_stock_remove).pack(side="left", padx=(p(8), 0))
-        self.lb_stock_msg = tk.Label(scard, text="", bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w")
+        self.lb_stock_msg = tk.Label(
+            scard, text="填 6 位代码即可，如 002428 / 600519",
+            bg=CARD, fg=DIM, font=(F_UI, 9), anchor="w")
         self.lb_stock_msg.pack(fill="x", padx=p(20), pady=(0, p(8)))
 
         # ---- 按钮
@@ -368,16 +381,21 @@ class AgentDeckApp:
     def do_stock_add(self) -> None:
         code = (self.ent_stock.get() or "").strip()
         if not code:
-            self.lb_stock_msg.config(text="先填代码，如 sh600519", fg=AMBER)
+            self.lb_stock_msg.config(text="先填代码，如 002428 或 sz002428", fg=AMBER)
             return
         res = http_post("/stocks", {"add": code}, timeout=12.0)
         if not res or not res.get("ok"):
             msg = (res or {}).get("msg") if isinstance(res, dict) else None
             self.lb_stock_msg.config(text=msg or "添加失败（桥接未响应？）", fg=RED)
             return
+        cfg = res.get("config") or {}
+        try:
+            shown = stock_quotes.validate_code(code)
+        except Exception:
+            shown = code
         self.ent_stock.delete(0, "end")
-        self.lb_stock_msg.config(text=f"已添加 {code.lower()}", fg=GREEN)
-        self._render_stocks(res.get("config") or {})
+        self.lb_stock_msg.config(text=f"已添加 {shown}", fg=GREEN)
+        self._render_stocks(cfg)
 
     def do_stock_remove(self) -> None:
         sel = self.stock_list.curselection()
@@ -396,10 +414,11 @@ class AgentDeckApp:
     def _render_stocks(self, cfg: dict[str, Any]) -> None:
         watch = cfg.get("watch") or []
         ix = cfg.get("indices") or ["sh000001", "sz399001"]
-        # 指数只读展示；真正可改的是下面 listbox 的自选
-        label = " · ".join(ix[:2]) if ix else "—"
+        # 指数只读；真正可改的是下面 listbox
         if len(ix) >= 2:
-            label = f"上证 {ix[0]} · 深成 {ix[1]}"
+            label = f"顶部指数（固定）上证 {ix[0]} · 深成 {ix[1]}"
+        else:
+            label = "顶部指数（固定）—"
         self.lb_stock_ix.config(text=label)
         cur = list(self.stock_list.get(0, "end"))
         if cur == list(watch):

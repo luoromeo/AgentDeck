@@ -27,9 +27,17 @@ class TestStockQuotes(unittest.TestCase):
     def test_validate_ok(self):
         self.assertEqual(sq.validate_code("SH600519"), "sh600519")
 
+    def test_validate_bare_digits(self):
+        # 用户常只填 6 位：6→沪，0/3→深
+        self.assertEqual(sq.validate_code("600519"), "sh600519")
+        self.assertEqual(sq.validate_code("002428"), "sz002428")
+        self.assertEqual(sq.validate_code("300750"), "sz300750")
+
     def test_validate_bad(self):
         with self.assertRaises(ValueError):
-            sq.validate_code("600519")
+            sq.validate_code("abc")
+        with self.assertRaises(ValueError):
+            sq.validate_code("12345")
 
     def test_parse_minute(self):
         q = sq.parse_minute_json("sh600519", SAMPLE)
