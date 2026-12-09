@@ -659,19 +659,19 @@ function skFmtPct(pct) {
   return s;
 }
 function drawStocks() {
-  // 对齐固件：指数条 SK_IX_H=100 / 列表从 108 起 / 行高 60
+  // 对齐固件：指数左右两列，价+% 同行；自选左名右价+%
   const sk = (st && st.sk) || {};
   const ix = sk.ix || [];
   const watch = sk.w || [];
   const colW = QW / 2;
-  const IX_H = 100, LIST_Y = 108, ROW_H = 60;
+  const IX_H = 82, LIST_Y = 90, ROW_H = 56;
   for (let i = 0; i < 2; i++) {
     const r = ix[i] || {};
     const x = QX + i * colW;
     stxt(r.n || r.c || '—', x, 30, 16, '#6B7280');
     const col = skPctCol(r.pct);
-    stxt(skFmtPrice(r.p), x, 66, 30, col, 'left', 600);
-    stxt(skFmtPct(r.pct), x, 94, 18, col, 'left', 500);
+    stxt(skFmtPrice(r.p), x, 68, 30, col, 'left', 600);
+    stxt(skFmtPct(r.pct), x + colW - 8, 72, 16, col, 'right');
   }
   if (sk.stale) stxt('延时', QR - 8, 30, 14, '#F59E0B', 'right');
   g.fillStyle = 'rgba(255,255,255,.06)';
@@ -684,10 +684,10 @@ function drawStocks() {
     watch.slice(0, maxRows).forEach((r, i) => {
       const y = LIST_Y + i * ROW_H;
       stxt(r.n || r.c || '—', QX, y + 22, 18, '#F5F5F5');
-      stxt(r.c || '', QX, y + 48, 14, '#6B7280');
+      stxt(r.c || '', QX, y + 46, 14, '#6B7280');
       const col = skPctCol(r.pct);
-      stxt(skFmtPrice(r.p), QR, y + 22, 20, col, 'right', 600);
-      stxt(skFmtPct(r.pct), QR, y + 48, 18, col, 'right');
+      stxt(skFmtPrice(r.p), QX + 292, y + 34, 20, col, 'right', 600);
+      stxt(skFmtPct(r.pct), QR, y + 34, 16, col, 'right');
     });
   }
   dots(7, 1);
