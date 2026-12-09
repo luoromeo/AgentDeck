@@ -1233,7 +1233,7 @@ static lv_obj_t *build_stocks(lv_obj_t *parent) {
     lv_obj_set_width(sk_ix_name[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_name[i], LV_LABEL_LONG_DOT);
 
-    sk_ix_price[i] = mk_label(p, &lv_font_montserrat_30, C_TEXT, "—", x, CONTENT_Y + 26);
+    sk_ix_price[i] = mk_label(p, &lv_font_montserrat_30, C_TEXT, "-", x, CONTENT_Y + 26);
     lv_obj_set_width(sk_ix_price[i], col_w - 8);
     lv_label_set_long_mode(sk_ix_price[i], LV_LABEL_LONG_CLIP);
 
