@@ -26,9 +26,14 @@ void ui_tick(const Buddy *m);   // 每 200ms：刷新计时、断连判定、电
 // USB 也是真链路：桥接能直接把帧写进 CDC，这时不该逼着用户先配网 + 配对才给看界面。
 void ui_note_serial(void);
 
-// 切页。UI_V_PAIR 显示配对页（未配对），其它值滑到对应 tile
+// 切页。UI_V_PAIR 显示配对页（未配对），其它值滑到对应 tile。
+// 目标页若不在可见序列，落到 home（再不行就序列第一页）。
 void ui_go(int view);
 int  ui_view();
+
+// 电脑 st.pg / st.ph：应用功能页顺序 + home。SETTINGS 由固件钉尾，不要放进 pages。
+// 与当前不同才重映射并写 NVS；非法/空序列直接忽略（保留上一版）。
+void ui_layout_apply(const uint8_t *pages, uint8_t n, uint8_t home);
 
 // 用户点开了一条会话 → 取出待发的详情请求（sid），没有就返回 false。
 // 由 net.cpp 在 /api/state 的响应里捎带回去：设备是纯 server，不主动连电脑。

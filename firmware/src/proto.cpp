@@ -3,6 +3,19 @@
 #include <ArduinoJson.h>
 
 #include "net.h"
+#include "ui.h"
+
+// st.pg / st.ph 用全小写全名，跟 pages.json 一致；未知 id 丢掉。
+static int page_id_from(const char *s) {
+  if (!s || !s[0]) return -1;
+  if (!strcmp(s, "water"))   return UI_V_WATER;
+  if (!strcmp(s, "stocks"))  return UI_V_STOCKS;
+  if (!strcmp(s, "quota"))   return UI_V_QUOTA;
+  if (!strcmp(s, "tasks"))   return UI_V_TASKS;
+  if (!strcmp(s, "stats"))   return UI_V_STATS;
+  if (!strcmp(s, "devices")) return UI_V_DEVICES;
+  return -1;
+}
 
 // 只保留 ASCII 可打印字符：字体没有 CJK 字形，混进去就是一堆方块。
 // 设计上《全英文界面》，非 ASCII 一律降级成 '·'。
@@ -198,6 +211,28 @@ bool proto_feed(const char *line, Buddy *m) {
       }
     }
     m->sk_wn = n_w;
+  }
+
+  // 滑动页序：电脑 pages.json 为真相。SETTINGS 不在 pg 里（固件钉尾）。
+  // 非法/空数组不覆盖——断网重连时偶发残帧别把 NVS 写坏。
+  JsonArray pg = doc["pg"];
+  if (!pg.isNull()) {
+    uint8_t ids[UI_V_COUNT];
+    uint8_t n = 0;
+    bool seen[UI_V_COUNT] = {};
+    for (JsonVariant v : pg) {
+      int id = page_id_from(v.as<const char *>());
+      if (id < 0 || id == UI_V_SETTINGS) continue;
+      if (seen[id]) continue;
+      seen[id] = true;
+      ids[n++] = (uint8_t)id;
+      if (n >= UI_V_COUNT - 1) break;  // 应用页最多 6，SETTINGS 占一位
+    }
+    if (n > 0) {
+      int home = page_id_from(doc["ph"] | "");
+      if (home < 0 || !seen[home]) home = ids[0];
+      ui_layout_apply(ids, n, (uint8_t)home);
+    }
   }
 
   // 走势线打点：15 秒一个。没满之前往后追加（线从左往右长出来），满了整体左移。

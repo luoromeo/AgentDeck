@@ -36,9 +36,23 @@ static lv_obj_t *scr;
 static lv_obj_t *tv;                    // 已配对后的滑动页
 static lv_obj_t *tiles[UI_V_COUNT];
 static lv_obj_t *pan_pair;              // 未配对时的全屏配对页
+static lv_obj_t *page_hold;             // 被关掉的应用页挂这里，不进滑动序列
+static lv_obj_t *dot_box[UI_V_COUNT];   // 每页页脚点容器，版式变了要重画
+
+// 可见滑动序列 = 应用页（电脑序）+ SETTINGS 钉尾。UI_V_* 是内容身份，列号运行时算。
+static uint8_t lay_pages[UI_V_COUNT - 1];
+static uint8_t lay_n = 0;
+static uint8_t lay_home = UI_V_QUOTA;
+static uint8_t vis[UI_V_COUNT];
+static uint8_t vis_n = 0;
 
 static ui_bright_cb g_bright_cb = nullptr;
 static int          g_bright = 180;
+
+static void dots_paint_all(void);
+static void layout_remap(bool go_home);
+static int  layout_col(int view);
+static int  layout_resolve(int prefer);
 
 // ---------------------------------------------------------------------------
 // 工具
@@ -103,20 +117,170 @@ static lv_obj_t *mk_btn(lv_obj_t *parent, int x, int y, int w, int h, const char
   return b;
 }
 
-// 页脚三个点：告诉用户"还能往左右滑"
-static void mk_dots(lv_obj_t *parent, int idx) {
-  int n = UI_V_COUNT;
+// 页脚点：个数 = 可见序列长度，高亮 = 本页在序列里的下标（不是 UI_V_*）。
+static void dots_paint_one(int view) {
+  lv_obj_t *box = (view >= 0 && view < UI_V_COUNT) ? dot_box[view] : nullptr;
+  if (!box) return;
+  lv_obj_clean(box);
+  int seq = layout_col(view);
+  if (seq < 0 || vis_n <= 0) return;
+  int n = vis_n;
   int gap = 13;
   int x0 = 240 - (n - 1) * gap / 2 - 3;
   for (int i = 0; i < n; i++) {
-    lv_obj_t *d = lv_obj_create(parent);
+    lv_obj_t *d = lv_obj_create(box);
     lv_obj_set_size(d, 7, 7);
-    lv_obj_set_pos(d, x0 + i * gap, 448);
+    lv_obj_set_pos(d, x0 + i * gap, 0);
     lv_obj_set_style_radius(d, 4, 0);
     lv_obj_set_style_border_width(d, 0, 0);
     lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(d, lv_color_hex(i == idx ? C_TEXT : 0x2E2E2E), 0);
+    lv_obj_set_style_bg_color(d, lv_color_hex(i == seq ? C_TEXT : 0x2E2E2E), 0);
   }
+}
+
+static void dots_paint_all(void) {
+  for (int i = 0; i < vis_n; i++) dots_paint_one(vis[i]);
+}
+
+static void mk_dots(lv_obj_t *parent, int view) {
+  // 容器钉在页脚：版式变了只 clean 重画子点，别重建整页。
+  lv_obj_t *box = lv_obj_create(parent);
+  lv_obj_set_size(box, 480, 7);
+  lv_obj_set_pos(box, 0, 448);
+  lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(box, 0, 0);
+  lv_obj_set_style_pad_all(box, 0, 0);
+  lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+  if (view >= 0 && view < UI_V_COUNT) dot_box[view] = box;
+  dots_paint_one(view);
+}
+
+// ---------------------------------------------------------------------------
+// 页序：电脑 st.pg/ph → 重映射 tile 列；NVS 缓存最近一次，开机先用。
+// ---------------------------------------------------------------------------
+static int layout_col(int view) {
+  for (int i = 0; i < vis_n; i++) if (vis[i] == (uint8_t)view) return i;
+  return -1;
+}
+
+static int layout_resolve(int prefer) {
+  if (layout_col(prefer) >= 0) return prefer;
+  if (layout_col(lay_home) >= 0) return lay_home;
+  return vis_n > 0 ? (int)vis[0] : UI_V_QUOTA;
+}
+
+static void layout_save_nvs(void) {
+  Preferences p;
+  if (!p.begin("layout", false)) return;
+  p.putBytes("pg", lay_pages, lay_n);
+  p.putUChar("n", lay_n);
+  p.putUChar("ph", lay_home);
+  p.end();
+}
+
+static void layout_default(void) {
+  // 与今日写死顺序一致，SETTINGS 钉尾。
+  static const uint8_t def[] = {
+    UI_V_WATER, UI_V_STOCKS, UI_V_QUOTA, UI_V_TASKS, UI_V_STATS, UI_V_DEVICES
+  };
+  lay_n = sizeof(def);
+  memcpy(lay_pages, def, lay_n);
+  lay_home = UI_V_QUOTA;
+  vis_n = 0;
+  for (uint8_t i = 0; i < lay_n; i++) vis[vis_n++] = lay_pages[i];
+  vis[vis_n++] = UI_V_SETTINGS;
+}
+
+static void layout_remap(bool go_home) {
+  if (!tv || !page_hold) return;
+  lv_obj_update_layout(tv);
+  lv_coord_t w = lv_obj_get_content_width(tv);
+  if (w <= 0) w = LCD_WIDTH;
+
+  bool on[UI_V_COUNT] = {};
+  for (uint8_t i = 0; i < vis_n; i++) {
+    uint8_t id = vis[i];
+    if (id >= UI_V_COUNT || !tiles[id]) continue;
+    on[id] = true;
+    if (lv_obj_get_parent(tiles[id]) != tv) lv_obj_set_parent(tiles[id], tv);
+    lv_obj_set_pos(tiles[id], (lv_coord_t)(i * w), 0);
+    // 两端只许朝里滑，避免滑出空列；中间左右都行。
+    lv_dir_t dir = LV_DIR_HOR;
+    if (vis_n == 1) dir = (lv_dir_t)0;
+    else if (i == 0) dir = LV_DIR_RIGHT;
+    else if (i + 1 == vis_n) dir = LV_DIR_LEFT;
+    ((lv_tileview_tile_t *)tiles[id])->dir = dir;
+  }
+  for (int id = 0; id < UI_V_COUNT; id++) {
+    if (on[id] || !tiles[id]) continue;
+    if (lv_obj_get_parent(tiles[id]) != page_hold) lv_obj_set_parent(tiles[id], page_hold);
+  }
+  dots_paint_all();
+  if (go_home) {
+    int v = layout_resolve(lay_home);
+    show(pan_pair, false);
+    show(tv, true);
+    if (tiles[v]) lv_obj_set_tile(tv, tiles[v], LV_ANIM_OFF);
+  }
+}
+
+void ui_layout_apply(const uint8_t *pages, uint8_t n, uint8_t home) {
+  if (!pages || n == 0 || n > UI_V_COUNT - 1) return;
+
+  // 去重 + 丢掉 SETTINGS / 非法 id（proto 已滤，这里再守一次）
+  uint8_t tmp[UI_V_COUNT - 1];
+  uint8_t tn = 0;
+  bool seen[UI_V_COUNT] = {};
+  for (uint8_t i = 0; i < n; i++) {
+    uint8_t id = pages[i];
+    if (id >= UI_V_COUNT || id == UI_V_SETTINGS) continue;
+    if (seen[id]) continue;
+    seen[id] = true;
+    tmp[tn++] = id;
+  }
+  if (tn == 0) return;
+  if (home >= UI_V_COUNT || !seen[home]) home = tmp[0];
+
+  if (tn == lay_n && home == lay_home && memcmp(tmp, lay_pages, tn) == 0) return;
+
+  memcpy(lay_pages, tmp, tn);
+  lay_n = tn;
+  lay_home = home;
+  vis_n = 0;
+  for (uint8_t i = 0; i < lay_n; i++) vis[vis_n++] = lay_pages[i];
+  vis[vis_n++] = UI_V_SETTINGS;
+
+  layout_remap(true);
+  layout_save_nvs();
+  Serial.printf("[ui] layout n=%u home=%u\n", (unsigned)lay_n, (unsigned)lay_home);
+}
+
+static void layout_load_nvs(void) {
+  Preferences p;
+  if (!p.begin("layout", true)) return;
+  uint8_t n = p.getUChar("n", 0);
+  uint8_t buf[UI_V_COUNT - 1];
+  size_t got = 0;
+  if (n > 0 && n <= UI_V_COUNT - 1) got = p.getBytes("pg", buf, n);
+  uint8_t home = p.getUChar("ph", UI_V_QUOTA);
+  p.end();
+  if (got != n || n == 0) return;
+  // 直接写入状态再 remap；不要走 apply（避免又写一遍 NVS）
+  uint8_t tn = 0;
+  bool seen[UI_V_COUNT] = {};
+  for (uint8_t i = 0; i < n; i++) {
+    uint8_t id = buf[i];
+    if (id >= UI_V_COUNT || id == UI_V_SETTINGS || seen[id]) continue;
+    seen[id] = true;
+    lay_pages[tn++] = id;
+  }
+  if (tn == 0) return;
+  lay_n = tn;
+  lay_home = (home < UI_V_COUNT && seen[home]) ? home : lay_pages[0];
+  vis_n = 0;
+  for (uint8_t i = 0; i < lay_n; i++) vis[vis_n++] = lay_pages[i];
+  vis[vis_n++] = UI_V_SETTINGS;
+  layout_remap(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2635,6 +2799,15 @@ void ui_init() {
   ui_pair_show(true, false, false);
   net_on_pair_done(ui_pair_done_cb);
 
+  // 被关掉的应用页挂这里：仍保留控件树（静态指针都指着它们），只是不进滑动。
+  page_hold = lv_obj_create(scr);
+  lv_obj_set_size(page_hold, 480, 480);
+  lv_obj_add_flag(page_hold, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(page_hold, LV_OBJ_FLAG_SCROLLABLE);
+
+  // 建页前先落到默认序，mk_dots 才能按可见序列画点；NVS 稍后覆盖。
+  layout_default();
+
   // 已配对后的滑动页
   tv = lv_tileview_create(scr);
   lv_obj_set_size(tv, 480, 480);
@@ -2659,6 +2832,9 @@ void ui_init() {
   build_stats(tiles[UI_V_STATS]);
   build_devices(tiles[UI_V_DEVICES]);
   build_settings(tiles[UI_V_SETTINGS]);
+
+  // 开机用 NVS 里上次电脑推过的版式；没有就保持默认 7 列。
+  layout_load_nvs();
 
   show(tv, false);   // 由 net 的配对状态决定显示哪一屏
 
@@ -2686,9 +2862,12 @@ void ui_go(int view) {
     return;
   }
   if (view < 0 || view >= UI_V_COUNT) return;
+  // 列号 ≠ UI_V_*：按 tile 指针滚，避免 set_tile_id 找错位置。
+  view = layout_resolve(view);
+  if (!tiles[view]) return;
   show(pan_pair, false);
   show(tv, true);
-  lv_obj_set_tile_id(tv, view, 0, LV_ANIM_ON);
+  lv_obj_set_tile(tv, tiles[view], LV_ANIM_ON);
 }
 
 int ui_view() {
@@ -3147,10 +3326,12 @@ static void dump_one(lv_obj_t *o, int depth) {
 // 测试用：起一次带动画的翻页（`#bench` 里量帧率用）。
 // 真机上没法让用户配合"现在划一下"，只能自己动。
 void ui_bench_swipe(void) {
-  if (!tv) return;
-  int v = (ui_view() + 1) % UI_V_COUNT;
-  // 8.4 没有 lv_tileview_set_tile()，滚动到对应列等价（tile 宽 = 屏宽）
-  lv_obj_scroll_to_x(tv, (lv_coord_t)(v * LCD_WIDTH), LV_ANIM_ON);
+  if (!tv || vis_n == 0) return;
+  int cur = layout_col(ui_view());
+  if (cur < 0) cur = 0;
+  int next = (cur + 1) % vis_n;
+  int v = vis[next];
+  if (tiles[v]) lv_obj_set_tile(tv, tiles[v], LV_ANIM_ON);
 }
 
 void ui_debug_dump() {
