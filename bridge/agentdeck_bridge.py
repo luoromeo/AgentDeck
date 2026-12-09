@@ -1029,10 +1029,16 @@ class Handler(BaseHTTPRequestHandler):
             }
             return self._send(200, json.dumps(body, ensure_ascii=False).encode())
         if path == "/stocks":
+            # ?q= 走本地 A/ETF 池子串搜索（对齐 dsh-stock-watch 添加筛选）
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            q = (qs.get("q") or [""])[0].strip()
             body = {
                 "config": stock_quotes.load_config(),
                 "quote": stock_quotes.frame(),
             }
+            if q:
+                body["rows"] = stock_quotes.search_stocks(q)
             return self._send(200, json.dumps(body, ensure_ascii=False).encode())
         return self._send(404, b'{"error":"not found"}')
 

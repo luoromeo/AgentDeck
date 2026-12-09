@@ -28,16 +28,30 @@ class TestStockQuotes(unittest.TestCase):
         self.assertEqual(sq.validate_code("SH600519"), "sh600519")
 
     def test_validate_bare_digits(self):
-        # 用户常只填 6 位：6→沪，0/3→深
+        # 用户常只填 6 位：6/5→沪，0/3/1→深
         self.assertEqual(sq.validate_code("600519"), "sh600519")
         self.assertEqual(sq.validate_code("002428"), "sz002428")
         self.assertEqual(sq.validate_code("300750"), "sz300750")
+        self.assertEqual(sq.validate_code("510300"), "sh510300")
 
     def test_validate_bad(self):
         with self.assertRaises(ValueError):
             sq.validate_code("abc")
         with self.assertRaises(ValueError):
             sq.validate_code("12345")
+
+    def test_search_by_name(self):
+        rows = sq.search_stocks("茅台")
+        self.assertTrue(any(r["code"] == "sh600519" for r in rows))
+        self.assertTrue(all("code" in r and "name" in r for r in rows))
+
+    def test_search_by_code(self):
+        rows = sq.search_stocks("002428")
+        self.assertTrue(any(r["code"] == "sz002428" for r in rows))
+
+    def test_search_empty(self):
+        self.assertEqual(sq.search_stocks(""), [])
+        self.assertEqual(sq.search_stocks("   "), [])
 
     def test_parse_minute(self):
         q = sq.parse_minute_json("sh600519", SAMPLE)
