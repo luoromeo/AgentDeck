@@ -48,6 +48,7 @@ import device
 import dsh_tasks
 import pairhost
 import quota
+import stock_quotes
 import wb_tasks
 from device import DeviceLink, PairError, TokenStore
 
@@ -674,6 +675,8 @@ class Machine:
             # 离线时钟页的天气地点。每帧都带：设备只在变化时才写 NVS，
             # 所以重复发送没有代价，而这样桥接重启/换城市都能自愈。
             "wx": {"la": WX["lat"], "lo": WX["lon"], "c": WX["city"]},
+            # 股票页：空也发，固件靠 sk_on 清掉陈旧行，而不是"缺键就留旧值"。
+            "sk": stock_quotes.frame(),
         }
         # OTA：有编译产物才广告（没有就整两个键都不出现，设备显示 no computer）
         ota_url, ota_stamp = fw_info()
@@ -1023,6 +1026,12 @@ class Handler(BaseHTTPRequestHandler):
                 },
             }
             return self._send(200, json.dumps(body, ensure_ascii=False).encode())
+        if path == "/stocks":
+            body = {
+                "config": stock_quotes.load_config(),
+                "quote": stock_quotes.frame(),
+            }
+            return self._send(200, json.dumps(body, ensure_ascii=False).encode())
         return self._send(404, b'{"error":"not found"}')
 
     def do_POST(self):
@@ -1119,6 +1128,42 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[pair] 已解除 {rec.name} @ {rec.host}", flush=True)
             return self._send(200, json.dumps({"ok": True, "notice": notice},
                                               ensure_ascii=False).encode())
+
+        if path == "/stocks":
+            # 自选增删写 %APPDATA%\AgentDeck\stocks.json；指数位固定，UI 不改 indices。
+            cfg = _body(raw)
+            cur = stock_quotes.load_config()
+            watch = list(cur.get("watch") or [])
+            try:
+                if "watch" in cfg and isinstance(cfg["watch"], list):
+                    watch = []
+                    for c in cfg["watch"]:
+                        w = stock_quotes.validate_code(str(c))
+                        if w not in watch and w not in cur["indices"]:
+                            watch.append(w)
+                if cfg.get("add"):
+                    w = stock_quotes.validate_code(str(cfg["add"]))
+                    if w in cur["indices"]:
+                        return _err(self, 400, "is_index", "这是指数代码，不用加进自选")
+                    if w not in watch:
+                        watch.append(w)
+                if cfg.get("remove"):
+                    w = stock_quotes.validate_code(str(cfg["remove"]))
+                    watch = [x for x in watch if x != w]
+            except ValueError as e:
+                return _err(self, 400, "bad_code", str(e))
+            stock_quotes.save_config({"indices": cur["indices"], "watch": watch})
+            # 立刻刷一次，避免等盘中 10s / 盘后 60s 才上屏
+            try:
+                stock_quotes.refresh_once()
+            except Exception as e:
+                print(f"[stock] refresh after save: {e}", flush=True)
+            body = {
+                "ok": True,
+                "config": stock_quotes.load_config(),
+                "quote": stock_quotes.frame(),
+            }
+            return self._send(200, json.dumps(body, ensure_ascii=False).encode())
 
         return self._send(404, b'{"error":"not found"}')
 
@@ -1224,6 +1269,7 @@ def main() -> int:
 
     DEVLINK.start()
     quota.start()   # 后台 60s 采集，HTTP 线程只读缓存
+    stock_quotes.start()  # 盘中 10s / 盘后 60s 刷腾讯快照，wire() 只读缓存
 
     global PAIRHOST
     PAIRHOST = pairhost.PairHost(STORE, ARGS.http_port)
